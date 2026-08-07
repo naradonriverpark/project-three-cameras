@@ -9,9 +9,16 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 
-# Recordings: ignore everything except the vocab_g1_id0276 example set
+# Recordings: ignore everything except the vocab_g1_id0276 example set.
+# The exception is narrowed to that take's own files, so anything else dropped
+# into the example folder (a stray capture, a scratch clip) stays untracked
+# instead of being committed by accident.
 recordings/*
 !recordings/vocab_g1_id0276/
+recordings/vocab_g1_id0276/*
+!recordings/vocab_g1_id0276/*_angle/
+recordings/vocab_g1_id0276/*_angle/*
+!recordings/vocab_g1_id0276/*_angle/vocab_g1_id0276_*_take_*.mp4
 
 # Browser preview transcodes
 .review_cache/
