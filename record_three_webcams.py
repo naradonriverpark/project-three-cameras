@@ -30,6 +30,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import count
 from posixpath import normpath
 from pathlib import Path
 from typing import Any
@@ -324,6 +325,19 @@ def review_cache_root() -> Path:
     return (PROJECT_ROOT / ".review_cache").resolve()
 
 
+def garbage_root() -> Path:
+    """Where rejected takes go. Nothing this app writes is ever deleted.
+
+    A relative GARBAGE_ROOT lands beside OUTPUT_ROOT rather than beside this
+    file, so rejecting a take on a rig recording to a portable drive renames it
+    on that drive instead of copying gigabytes back to the system disk.
+    """
+    path = Path(str(getattr(config, "GARBAGE_ROOT", "garbage"))).expanduser()
+    if path.is_absolute():
+        return path.resolve()
+    return (output_root().parent / path).resolve()
+
+
 def configured_path(value: str) -> Path:
     path = Path(str(value)).expanduser()
     if not path.is_absolute():
@@ -341,6 +355,140 @@ def vocab_csv_path() -> Path:
 
 def progress_csv_path() -> Path:
     return configured_path(getattr(config, "PROGRESS_CSV", "recording_progress.csv"))
+
+
+def signers_csv_path() -> Path:
+    return configured_path(getattr(config, "SIGNERS_CSV", "signers.csv"))
+
+
+SIGNER_FIELDS = ["signer_id", "added_at", "notes"]
+SIGNER_DIR = re.compile(r"^signer_0*(\d+)$")
+
+
+def signer_digits() -> int:
+    return max(1, int(getattr(config, "SIGNER_DIGITS", 2)))
+
+
+def parse_signer(value: Any) -> int:
+    """A signer ID is a plain positive number and nothing else."""
+    text = str(value if value is not None else "").strip()
+    if not text.isdigit() or int(text) < 1:
+        raise ValueError("Choose a signer ID first (a whole number, 1 or higher).")
+    return int(text)
+
+
+def signer_folder(signer: int) -> str:
+    return f"signer_{int(signer):0{signer_digits()}d}"
+
+
+def signer_label(signer: int | None) -> str:
+    """Label for a signer, including takes recorded before signers existed."""
+    return f"signer {int(signer):0{signer_digits()}d}" if signer else "unassigned"
+
+
+def signer_from_dir(name: str) -> int | None:
+    match = SIGNER_DIR.match(name)
+    return int(match.group(1)) if match and int(match.group(1)) >= 1 else None
+
+
+def read_signer_rows() -> list[dict[str, str]]:
+    path = signers_csv_path()
+    if not path.exists():
+        return []
+    with path.open(newline="", encoding="utf-8") as file:
+        rows = []
+        for row in csv.DictReader(file):
+            try:
+                row["signer_id"] = str(parse_signer(row.get("signer_id")))
+            except ValueError:
+                continue
+            rows.append(row)
+    return rows
+
+
+def write_signer_rows(rows: list[dict[str, str]]) -> None:
+    path = signers_csv_path()
+    with path.open("w", newline="", encoding="utf-8") as file:
+        writer = csv.DictWriter(file, fieldnames=SIGNER_FIELDS)
+        writer.writeheader()
+        for row in sorted(rows, key=lambda item: int(item["signer_id"])):
+            writer.writerow({field: row.get(field, "") for field in SIGNER_FIELDS})
+
+
+def recorded_signers() -> set[int]:
+    """Signers that have footage on disk, whether or not signers.csv knows them.
+
+    Recordings copied in from another machine bring their own signer folders,
+    and a dropdown that cannot offer those numbers would quietly start a
+    parallel set of takes under a new ID.
+    """
+    found: set[int] = set()
+    for root in (output_root(), garbage_root()):
+        if not root.exists():
+            continue
+        for vocab_dir in root.iterdir():
+            if not vocab_dir.is_dir():
+                continue
+            for child in vocab_dir.iterdir():
+                signer = signer_from_dir(child.name) if child.is_dir() else None
+                if signer:
+                    found.add(signer)
+    return found
+
+
+def known_signers() -> list[int]:
+    signers = {int(row["signer_id"]) for row in read_signer_rows()} | recorded_signers()
+    if not signers:
+        # A fresh checkout still needs something in the dropdown, and the first
+        # signer on any rig is signer 1.
+        add_signer(1)
+        return [1]
+    return sorted(signers)
+
+
+def add_signer(signer: Any = None) -> int:
+    """Register a signer ID. Without one, take the next unused number."""
+    rows = read_signer_rows()
+    taken = {int(row["signer_id"]) for row in rows} | recorded_signers()
+    if signer is None or str(signer).strip() == "":
+        number = next(candidate for candidate in count(1) if candidate not in taken)
+    else:
+        number = parse_signer(signer)
+    if number not in {int(row["signer_id"]) for row in rows}:
+        rows.append(
+            {
+                "signer_id": str(number),
+                "added_at": datetime.now().isoformat(timespec="seconds"),
+                "notes": "",
+            }
+        )
+        write_signer_rows(rows)
+    return number
+
+
+def signer_options() -> list[dict[str, Any]]:
+    """The signer dropdown, formatted server-side so one place decides digits."""
+    return [{"id": signer, "label": signer_label(signer)} for signer in known_signers()]
+
+
+def take_directory(root: Path, slug: str, signer: int | None, camera_folder: str) -> Path:
+    """Where one angle of one signer's takes lives.
+
+    Takes recorded before signers existed sit directly under the word, and are
+    read from there rather than moved, so the folders committed as the example
+    set stay where the README says they are.
+    """
+    if signer is None:
+        return root / slug / camera_folder
+    return root / slug / signer_folder(signer) / camera_folder
+
+
+def take_filename(slug: str, signer: int | None, camera_folder: str, take: int) -> str:
+    signer_part = f"{signer_folder(signer)}_" if signer else ""
+    return (
+        f"{slug}_{signer_part}{camera_folder}_take_{take:0{config.TAKE_DIGITS}d}"
+        f"{config.VIDEO_EXTENSION}"
+    )
 
 
 def worksheet_target_path(target: str) -> str:
@@ -464,6 +612,9 @@ def vocabulary_by_slug() -> dict[str, dict[str, str]]:
     return {row["slug"]: row for row in load_vocabulary()}
 
 
+# A word is recorded or it is not; there is no approval step. Every take sitting
+# under recordings/ is a valid take, and rejecting one moves it to garbage/,
+# which is what takes it out of these counts.
 PROGRESS_FIELDS = [
     "vocab_id",
     "slug",
@@ -471,12 +622,11 @@ PROGRESS_FIELDS = [
     "set_no",
     "sequence",
     "mandatory",
-    "recorded_takes",
-    "accepted_take",
+    "takes",
+    "signers",
     "rejected_takes",
     "status",
-    "reviewed_at",
-    "reviewer",
+    "updated_at",
     "notes",
 ]
 
@@ -498,40 +648,41 @@ def write_progress_rows(rows: dict[str, dict[str, str]]) -> None:
             writer.writerow({field: row.get(field, "") for field in PROGRESS_FIELDS})
 
 
+def rejected_take_count(slug: str) -> int:
+    """Takes moved to garbage/ for one word, counted from the folder itself.
+
+    Nothing records a rejection in the CSV: the file's location is the record,
+    so a take restored by hand stops being counted the moment it is moved back.
+    """
+    vocab_dir = garbage_root() / slug
+    if not vocab_dir.exists():
+        return 0
+    take_pattern = re.compile(r"_take_(\d+)\.")
+    keys = set()
+    for path in vocab_dir.rglob(f"*{config.VIDEO_EXTENSION}"):
+        match = take_pattern.search(path.name)
+        if match:
+            keys.add((path.parent.parent.name, int(match.group(1))))
+    return len(keys)
+
+
 def sync_progress_csv() -> dict[str, dict[str, str]]:
     vocab_rows = load_vocabulary()
     progress = read_progress_rows()
     library = scan_library(include_progress=False)
-    # Only complete takes count as recorded; a take missing an angle would
-    # otherwise mark the word as needing review when it needs re-recording.
-    recorded_take_numbers = {
-        item["slug"]: {str(take["take"]) for take in item["takes"] if take.get("complete", True)}
+    # Only complete takes count: a take missing an angle cannot be used and
+    # would otherwise make a word look finished when it needs re-recording.
+    usable = {
+        item["slug"]: [take for take in item["takes"] if take.get("complete", True)]
         for item in library
     }
 
     for vocab in vocab_rows:
         slug = vocab["slug"]
         row = progress.get(slug, {})
-        available_takes = recorded_take_numbers.get(slug, set())
-        accepted_take = row.get("accepted_take", "")
-        if accepted_take and accepted_take not in available_takes:
-            accepted_take = ""
-        rejected = [
-            item
-            for item in row.get("rejected_takes", "").split("|")
-            if item and item in available_takes
-        ]
-        rejected_takes = "|".join(sorted(set(rejected), key=int))
-        recorded_takes = str(len(available_takes))
-        rejected_count = len(rejected)
-        if accepted_take:
-            status = "done"
-        elif rejected_count and int(recorded_takes) <= rejected_count:
-            status = "needs_recording"
-        elif int(recorded_takes) > 0:
-            status = "needs_review"
-        else:
-            status = "not_recorded"
+        takes = usable.get(slug, [])
+        signers = sorted({take["signer"] for take in takes if take.get("signer")})
+        newest = max((take.get("modified_at", "") for take in takes), default="")
         progress[slug] = {
             **row,
             "vocab_id": vocab["vocab_id"],
@@ -540,81 +691,89 @@ def sync_progress_csv() -> dict[str, dict[str, str]]:
             "set_no": vocab["set_no"],
             "sequence": vocab["sequence"],
             "mandatory": vocab["mandatory"],
-            "recorded_takes": recorded_takes,
-            "accepted_take": accepted_take,
-            "rejected_takes": rejected_takes,
-            "status": status,
+            "takes": str(len(takes)),
+            "signers": "|".join(str(signer) for signer in signers),
+            "rejected_takes": str(rejected_take_count(slug)),
+            "status": "recorded" if takes else "not_recorded",
+            "updated_at": newest,
         }
 
     write_progress_rows(progress)
     return progress
 
 
-def update_take_review(slug: str, take: int, accepted: bool, reviewer: str = "") -> dict[str, str]:
-    library = {item["slug"]: item for item in scan_library(include_progress=False)}
-    available_takes = {int(item["take"]) for item in library.get(slug, {}).get("takes", [])}
-    if take not in available_takes:
-        raise ValueError("That take does not exist for this word.")
-
-    progress = sync_progress_csv()
-    row = progress.get(slug)
-    if row is None:
-        raise ValueError("Unknown vocabulary item.")
-    rejected = [item for item in row.get("rejected_takes", "").split("|") if item]
-    take_text = str(take)
-    if accepted:
-        row["accepted_take"] = take_text
-        rejected = [item for item in rejected if item != take_text]
-        row["status"] = "done"
-    else:
-        row["accepted_take"] = "" if row.get("accepted_take") == take_text else row.get("accepted_take", "")
-        if take_text not in rejected:
-            rejected.append(take_text)
-        row["status"] = "needs_recording"
-    row["rejected_takes"] = "|".join(sorted(rejected, key=int))
-    row["reviewed_at"] = datetime.now().isoformat(timespec="seconds")
-    row["reviewer"] = reviewer
-    progress[slug] = row
-    write_progress_rows(progress)
-    return row
-
-
-def delete_take(slug: str, take: int) -> dict[str, Any]:
+def find_take(slug: str, signer: int | None, take: int) -> dict[str, Any]:
     library = {item["slug"]: item for item in scan_library(include_progress=False)}
     vocab = library.get(slug)
     if not vocab:
         raise ValueError("Unknown vocabulary item.")
-
-    selected_take = None
     for item in vocab.get("takes", []):
-        if int(item["take"]) == take:
-            selected_take = item
-            break
-    if selected_take is None:
-        raise ValueError("That take does not exist for this word.")
+        if item["signer"] == signer and int(item["take"]) == take:
+            return item
+    raise ValueError(f"{signer_label(signer)} has no take {take} for this word.")
 
-    deleted: list[str] = []
-    for file_info in selected_take["files"]:
+
+def free_destination(path: Path) -> Path:
+    """A path that will not overwrite anything.
+
+    next_take_number() counts garbage as well as recordings, so a take number
+    is never handed out twice and this should never fire. It exists so that a
+    folder restored by hand and re-rejected cannot silently destroy the copy
+    already sitting there.
+    """
+    if not path.exists():
+        return path
+    for attempt in count(2):
+        candidate = path.with_name(f"{path.stem}_dup{attempt}{path.suffix}")
+        if not candidate.exists():
+            return candidate
+    raise RuntimeError("unreachable")
+
+
+def prune_empty_dirs(directory: Path, stop: Path) -> None:
+    """Remove the emptied folders a take leaves behind, never past `stop`."""
+    while directory != stop and stop in directory.parents:
+        try:
+            directory.rmdir()
+        except OSError:
+            return
+        directory = directory.parent
+
+
+def reject_take(slug: str, signer: int | None, take: int) -> dict[str, Any]:
+    """Move a take out of the library instead of deleting it.
+
+    The files are moved, not copied: one take must never exist in two places,
+    or a later pass over garbage/ would re-import footage that is still live.
+    """
+    selected = find_take(slug, signer, take)
+    root = output_root()
+    garbage = garbage_root()
+
+    moved: list[str] = []
+    for file_info in selected["files"]:
         source = Path(file_info["path"]).resolve()
-        root = output_root()
         if root not in source.parents or not source.is_file():
             continue
 
+        destination = free_destination(garbage / source.relative_to(root))
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(source), str(destination))
+        moved.append(str(destination))
+
+        # The review transcode is a cache of a file that is no longer in the
+        # library, and ensure_review_proxy() rebuilds it from scratch if the
+        # take is ever restored.
         proxy = review_proxy_path(source)
-        source.unlink()
-        deleted.append(str(source))
         if proxy.exists() and proxy.is_file():
             proxy.unlink()
 
-        for directory in [source.parent, source.parent.parent]:
-            try:
-                directory.rmdir()
-            except OSError:
-                pass
+        prune_empty_dirs(source.parent, root)
 
     progress = sync_progress_csv()
     return {
-        "deleted": deleted,
+        "moved": moved,
+        "garbage_root": str(garbage),
         "progress": progress.get(slug, {}),
     }
 
@@ -1208,19 +1367,26 @@ def list_generic_camera_devices(limit: int = 10) -> list[dict[str, Any]]:
     return devices
 
 
-def next_take_number(vocab: str) -> int:
+def next_take_number(vocab: str, signer: int) -> int:
+    """Next take number for one signer's set of takes for one word.
+
+    Take numbers run per signer, so two people signing the same word both start
+    at take 1 and neither has to know the other exists. Garbage counts too: a
+    number is never reused, which keeps a rejected take and its replacement
+    distinguishable and stops the move into garbage/ from colliding.
+    """
     pattern = re.compile(r"_take_(\d+)\.")
     max_take = 0
-    vocab_root = output_root() / vocab
-    if not vocab_root.exists():
-        return 1
-
-    for path in vocab_root.rglob("*"):
-        if not path.is_file():
+    for root in (output_root(), garbage_root()):
+        vocab_root = root / vocab / signer_folder(signer)
+        if not vocab_root.exists():
             continue
-        match = pattern.search(path.name)
-        if match:
-            max_take = max(max_take, int(match.group(1)))
+        for path in vocab_root.rglob("*"):
+            if not path.is_file():
+                continue
+            match = pattern.search(path.name)
+            if match:
+                max_take = max(max_take, int(match.group(1)))
     return max_take + 1
 
 
@@ -1413,6 +1579,15 @@ TAKE_DIGITS = {config.TAKE_DIGITS!r}
     local_config_path().write_text(content, encoding="utf-8")
 
 
+def stall_seconds() -> float:
+    """How long a camera may deliver nothing before it counts as stalled.
+
+    Well above the gap between frames at any rate this app will record at, and
+    well below the length of a take, so a stall is a fault and never a stutter.
+    """
+    return max(0.2, float(getattr(config, "CAMERA_STALL_SECONDS", 1.5)))
+
+
 def placeholder_jpeg(message: str) -> bytes:
     frame = np.zeros((360, 640, 3), dtype=np.uint8)
     cv2.putText(frame, message[:42], (24, 185), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (245, 245, 245), 2, cv2.LINE_AA)
@@ -1438,6 +1613,10 @@ class CameraWorker:
     observed_fps: float = 0.0
     _fps_frames: int = 0
     _fps_at: float = field(default_factory=time.time)
+    last_frame_at: float = field(default_factory=time.time)
+    # Longest stall seen during the take in progress, in seconds. 0.0 means the
+    # cameras held up the whole way through.
+    stalled_while_recording: float = 0.0
     thread: threading.Thread | None = None
 
     def start(self) -> None:
@@ -1447,22 +1626,41 @@ class CameraWorker:
     def _read_loop(self) -> None:
         while not self.stop_event.is_set():
             ok, frame = self.capture.read()
-            if not ok or frame is None:
-                time.sleep(0.02)
-                continue
+            delivered = ok and frame is not None
+            now = time.time()
             with self.lock:
-                self.frame = frame
-                self._fps_frames += 1
-                now = time.time()
+                if delivered:
+                    self.frame = frame
+                    self.last_frame_at = now
+                    self._fps_frames += 1
+                # Closed on the wall clock, not on frame arrival. A camera that
+                # drops off the bus returns failed reads forever, and an fps
+                # window that only advanced on success would leave the last
+                # healthy figure on screen for the rest of the session --
+                # making a dead camera read as a working one.
                 elapsed = now - self._fps_at
                 if elapsed >= 1.0:
                     self.observed_fps = self._fps_frames / elapsed
                     self._fps_frames = 0
                     self._fps_at = now
-            time.sleep(0.001)
+            time.sleep(0.001 if delivered else 0.02)
+
+    def stalled_for(self) -> float:
+        """Seconds since the last frame, or 0.0 while the camera is healthy."""
+        with self.lock:
+            gap = time.time() - self.last_frame_at
+        return gap if gap >= stall_seconds() else 0.0
 
     def latest_frame(self) -> np.ndarray | None:
+        """The newest frame, or None once it is too old to still be live.
+
+        Returning a stale frame is what made a dead camera look like a working
+        one: the preview held the last good image, and a person sitting still
+        looks much like a frozen picture of a person sitting still.
+        """
         with self.lock:
+            if time.time() - self.last_frame_at >= stall_seconds():
+                return None
             return None if self.frame is None else self.frame.copy()
 
     def start_recording(self, path: Path, started_at: float) -> None:
@@ -1488,6 +1686,7 @@ class CameraWorker:
             self.frames_written = 0
             self.writer_fps = fps
             self.writer_started_at = started_at
+            self.stalled_while_recording = 0.0
             self.record_stop_event = threading.Event()
             self.record_thread = threading.Thread(
                 target=self._record_loop,
@@ -1519,6 +1718,14 @@ class CameraWorker:
         with self.lock:
             if self.writer is None or self.frame is None:
                 return
+            # Keep padding even while stalled: every angle writes on one shared
+            # clock, so a file that stops short would break the frame alignment
+            # segment_takes.py depends on. Record how long the freeze lasted
+            # instead, and let stop_recording() say so out loud -- a take that
+            # is quietly a still photograph is the worst outcome here.
+            gap = time.time() - self.last_frame_at
+            if gap >= stall_seconds():
+                self.stalled_while_recording = max(self.stalled_while_recording, gap)
             while self.frames_written < expected_frames:
                 self.writer.write(self.frame)
                 self.frames_written += 1
@@ -1547,6 +1754,7 @@ class CameraWorker:
             writer = self.writer
             path = self.output_path
             frames = self.frames_written
+            stalled = self.stalled_while_recording
             self.writer = None
             self.output_path = None
             self.frames_written = 0
@@ -1555,7 +1763,12 @@ class CameraWorker:
             self.record_stop_event = None
             self.record_thread = None
         writer.release()
-        return {"path": str(path), "frames": frames}
+        return {
+            "path": str(path),
+            "frames": frames,
+            "display_name": self.camera["display_name"],
+            "stalled": round(stalled, 1),
+        }
 
     def close(self) -> None:
         self.stop_event.set()
@@ -1574,6 +1787,7 @@ class RecorderState:
         self.recording = False
         self.reopening = False
         self.vocab = ""
+        self.signer = 0
         self.take = 0
         self.started_at = 0.0
         self.reopen_lock = threading.Lock()
@@ -1654,12 +1868,16 @@ class RecorderState:
                     return worker
         return None
 
-    def start_recording(self, raw_vocab: str) -> dict[str, Any]:
+    def start_recording(self, raw_vocab: str, raw_signer: Any) -> dict[str, Any]:
         vocab_map = vocabulary_by_slug()
         slug = sanitize_vocab(raw_vocab)
         vocab_row = vocab_map.get(slug)
         if not vocab_row:
             raise ValueError("Choose a vocabulary word first.")
+        # Before the cameras, not after: a take whose signer is unknown cannot
+        # be filed anywhere, and the whole point of asking is that the answer
+        # is part of the path.
+        signer = parse_signer(raw_signer)
         with self.lock:
             if self.recording:
                 raise RuntimeError("Already recording.")
@@ -1683,7 +1901,13 @@ class RecorderState:
                     f"below the {QUALITY_FLOOR_TEXT} target"
                 )
             live_fps = worker.observed_fps
-            if live_fps < 1:
+            stalled = worker.stalled_for()
+            if stalled:
+                problems.append(
+                    f"{name} has delivered nothing for {stalled:.0f}s -- check the cable, "
+                    f"then use Reopen Cameras in Settings"
+                )
+            elif live_fps < 1:
                 problems.append(f"{name} is not delivering frames (live {live_fps:.1f}fps)")
             elif live_fps < MIN_FPS * 0.8:
                 (problems if ENFORCE_QUALITY_FLOOR else warnings).append(
@@ -1699,18 +1923,14 @@ class RecorderState:
         if problems:
             raise RuntimeError("Cannot record: " + "; ".join(problems) + ".")
 
-        take = next_take_number(slug)
+        take = next_take_number(slug, signer)
         created_paths = []
         started_at = time.time()
         try:
             for worker in workers:
-                folder = output_root() / slug / worker.camera["folder"]
+                folder = take_directory(output_root(), slug, signer, worker.camera["folder"])
                 folder.mkdir(parents=True, exist_ok=True)
-                filename = (
-                    f"{slug}_{worker.camera['folder']}_take_{take:0{config.TAKE_DIGITS}d}"
-                    f"{config.VIDEO_EXTENSION}"
-                )
-                path = folder / filename
+                path = folder / take_filename(slug, signer, worker.camera["folder"], take)
                 worker.start_recording(path, started_at)
                 created_paths.append(path)
         except Exception:
@@ -1730,6 +1950,7 @@ class RecorderState:
         with self.lock:
             self.recording = True
             self.vocab = slug
+            self.signer = signer
             self.take = take
             self.started_at = started_at
         sync_progress_csv()
@@ -1737,6 +1958,8 @@ class RecorderState:
             "vocab": slug,
             "word": vocab_row["word"],
             "vocab_id": vocab_row["vocab_id"],
+            "signer": signer,
+            "signer_label": signer_label(signer),
             "take": take,
             "files": [str(path) for path in created_paths],
             "warnings": warnings,
@@ -1758,7 +1981,16 @@ class RecorderState:
             if result is not None:
                 files.append(result)
         sync_progress_csv()
-        return {"files": files, "duration": duration}
+        # A camera that froze part-way through leaves a file of the right length
+        # holding a still image, which nothing downstream can tell from a real
+        # take. Say so now, while the signer is still in the chair.
+        stalled = [
+            f"{item['display_name']} stopped delivering frames for {item['stalled']}s during this take -- "
+            f"that stretch of {Path(item['path']).name} is a frozen frame"
+            for item in files
+            if item.get("stalled")
+        ]
+        return {"files": files, "duration": duration, "stalled": stalled}
 
     def status(self) -> dict[str, Any]:
         with self.lock:
@@ -1769,6 +2001,8 @@ class RecorderState:
                 "recording": self.recording,
                 "reopening": self.reopening,
                 "vocab": self.vocab,
+                "signer": self.signer,
+                "signer_label": signer_label(self.signer),
                 "take": self.take,
                 "duration": duration,
                 "errors": errors,
@@ -1777,6 +2011,7 @@ class RecorderState:
                         "label": worker.camera["label"],
                         "display_name": worker.camera["display_name"],
                         "source": worker.camera["source"],
+                        "stalled": round(worker.stalled_for(), 1),
                         "actual": {**worker.actual, "observed_fps": round(worker.observed_fps, 1)},
                     }
                     for worker in workers
@@ -1829,8 +2064,8 @@ APP_HTML = r"""<!doctype html>
     #recordBtn { color: #fff; background: var(--danger); border-color: #c94b5b; }
     #stopBtn { color: #17324d; background: var(--blue); border-color: #bdd2f8; }
     .app-title { margin-left: auto; color: var(--muted); font-size: 14px; text-align: right; }
-    .toolbar { display: grid; grid-template-columns: minmax(260px, 1fr) minmax(140px, 220px) auto auto; gap: 10px; margin-bottom: 12px; }
-    .record-status { display: grid; grid-template-columns: minmax(180px, 1fr) auto auto; gap: 12px; align-items: center; margin-bottom: 12px; }
+    .toolbar { display: grid; grid-template-columns: minmax(240px, 1fr) auto minmax(120px, 170px) auto auto auto; gap: 10px; margin-bottom: 12px; }
+    .record-status { display: grid; grid-template-columns: minmax(180px, 1fr) auto auto auto; gap: 12px; align-items: center; margin-bottom: 12px; }
     .record-status strong { font-size: 18px; }
     .timer { font-variant-numeric: tabular-nums; font-size: 24px; font-weight: 800; color: var(--danger); }
     .grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; align-items: start; }
@@ -1872,8 +2107,8 @@ APP_HTML = r"""<!doctype html>
     .review-empty { display: grid; grid-column: 1 / -1; min-height: 360px; place-items: center; padding: 24px; border: 1px dashed var(--line); border-radius: 8px; color: var(--muted); background: #fff; text-align: center; }
     .file-list { display: grid; gap: 8px; }
     .status-pill { display: inline-flex; align-items: center; height: 24px; padding: 0 8px; border-radius: 999px; border: 1px solid var(--line); font-size: 12px; color: var(--muted); background: #fff; }
-    .status-pill.done { color: var(--ok); background: #eaf5ee; border-color: #b9dcc7; }
-    .status-pill.needs_review, .status-pill.needs_recording { color: var(--warn); background: #fff5d6; border-color: #f0d787; }
+    .status-pill.recorded { color: var(--ok); background: #eaf5ee; border-color: #b9dcc7; }
+    .status-pill.incomplete { color: var(--warn); background: #fff5d6; border-color: #f0d787; }
     .hint, .errors { color: var(--muted); font-size: 14px; }
     .errors { color: var(--danger); margin-bottom: 12px; }
     /* Action failures live here instead of in the status line, which the
@@ -1928,13 +2163,16 @@ APP_HTML = r"""<!doctype html>
       <div id="progressSummary" class="panel hint" style="margin-bottom:12px;"></div>
       <div class="toolbar">
         <select id="wordSelect"></select>
-        <span id="selectedWordStatus" class="status-pill">not_recorded</span>
+        <span id="selectedWordStatus" class="status-pill">not recorded</span>
+        <select id="signerSelect" title="Who is signing. Every take is filed under this ID."></select>
+        <button id="addSignerBtn" title="Register another signer ID">+ Signer</button>
         <button id="recordBtn">Record</button>
         <button id="stopBtn" disabled>Stop</button>
       </div>
       <div id="recordStatus" class="panel record-status">
-        <div><span class="recording-dot"></span><strong id="recordStatusText">Ready</strong><div id="recordStatusDetail" class="hint">Choose a word and press Record.</div></div>
+        <div><span class="recording-dot"></span><strong id="recordStatusText">Ready</strong><div id="recordStatusDetail" class="hint">Choose a signer and a word, then press Record.</div></div>
         <div class="timer" id="recordTimer">00:00.0</div>
+        <span id="recordSignerPill" class="status-pill">signer -</span>
         <span id="recordTakePill" class="status-pill">take -</span>
       </div>
       <div id="cameras" class="grid"></div>
@@ -1946,13 +2184,12 @@ APP_HTML = r"""<!doctype html>
           <div class="filter-bar">
             <input id="reviewSearch" list="wordSuggestions" autocomplete="off" placeholder="Search word or VOCAB ID">
             <datalist id="wordSuggestions"></datalist>
+            <select id="signerFilter" title="Count and show takes from one signer only"></select>
             <div class="filter-buttons">
               <button data-filter="all" class="active">All</button>
               <button data-filter="not_recorded">Not Recorded</button>
-              <button data-filter="needs_review">Needs Review</button>
-              <button data-filter="needs_recording">Retake Needed</button>
-              <button data-filter="done">Done</button>
-              <button data-filter="recorded">Has Takes</button>
+              <button data-filter="recorded">Recorded</button>
+              <button data-filter="incomplete">Incomplete</button>
             </div>
             <button id="refreshLibraryBtn">Refresh Words</button>
           </div>
@@ -1971,9 +2208,7 @@ APP_HTML = r"""<!doctype html>
             <button id="playAllBtn">Play All</button>
             <button id="restartAllBtn">Restart</button>
             <span class="spacer"></span>
-            <button id="acceptTakeBtn" class="success">Accept</button>
-            <button id="rejectTakeBtn">Reject</button>
-            <button id="deleteTakeBtn" class="danger">Delete Take</button>
+            <button id="rejectTakeBtn" class="danger" title="Move this take to the garbage folder. The files are kept.">Reject Take</button>
           </div>
           <div id="reviewStatus" class="hint"></div>
           <div id="reviewVideos" class="videos"></div>
@@ -2010,6 +2245,7 @@ APP_HTML = r"""<!doctype html>
   <script>
     let settings = null;
     let library = [];
+    let signers = [];
 
     const pages = {
       record: document.getElementById("recordPage"),
@@ -2020,6 +2256,9 @@ APP_HTML = r"""<!doctype html>
     const recordStatusDetail = document.getElementById("recordStatusDetail");
     const recordTimer = document.getElementById("recordTimer");
     const recordTakePill = document.getElementById("recordTakePill");
+    const recordSignerPill = document.getElementById("recordSignerPill");
+    const signerSelect = document.getElementById("signerSelect");
+    const signerFilter = document.getElementById("signerFilter");
     const errorsEl = document.getElementById("errors");
     const camerasEl = document.getElementById("cameras");
     const wordSelect = document.getElementById("wordSelect");
@@ -2042,6 +2281,10 @@ APP_HTML = r"""<!doctype html>
     let activeFilter = "all";
     let lastStatus = null;
     let activePage = "record";
+    // Sessions are long and one signer records many words in a row, so the
+    // choice outlives a reload rather than resetting to whoever is first.
+    let selectedSigner = localStorage.getItem("signerId") || "";
+    let signerScope = "";
 
     async function getJson(url) {
       const response = await fetch(url);
@@ -2189,15 +2432,22 @@ APP_HTML = r"""<!doctype html>
         const actual = live?.actual ? `${live.actual.width}x${live.actual.height} @ ${live.actual.fps}fps ${live.actual.fourcc} | live ${live.actual.observed_fps || 0}fps` : "not open";
         section.querySelector("strong").textContent = camera.display_name;
         section.querySelector(".camera-source").textContent = camera.source;
-        section.querySelector(".camera-actual").textContent = actual;
+        const line = section.querySelector(".camera-actual");
+        // A stalled camera has to shout. Its numbers still look plausible --
+        // they are simply the last ones it reported before going quiet.
+        line.textContent = live?.stalled
+          ? `NO FRAMES FOR ${live.stalled}s - check this camera` : actual;
+        line.style.color = live?.stalled ? "var(--danger)" : "";
+        line.style.fontWeight = live?.stalled ? "800" : "";
       }
     }
 
     function setRecording(recording, reopening = false) {
       document.body.classList.toggle("recording", recording);
-      recordBtn.disabled = recording || reopening;
+      recordBtn.disabled = recording || reopening || !selectedSigner;
       stopBtn.disabled = !recording;
       wordSelect.disabled = recording || reopening;
+      signerSelect.disabled = recording || reopening;
     }
 
     function formatDuration(seconds) {
@@ -2212,8 +2462,43 @@ APP_HTML = r"""<!doctype html>
       return library.find(item => item.slug === selectedWord) || null;
     }
 
+    function signerName(id) {
+      return signers.find(signer => String(signer.id) === String(id))?.label || `signer ${id}`;
+    }
+
+    // Takes belonging to one signer, or all of them when no signer is given.
+    // Takes recorded before signers existed carry no ID and only ever show up
+    // in the unscoped view.
+    function takesFor(item, signer) {
+      const takes = item?.takes || [];
+      return signer ? takes.filter(take => String(take.signer || "") === String(signer)) : takes;
+    }
+
+    function renderSignerControls() {
+      const options = signers.map(signer =>
+        `<option value="${escapeAttr(signer.id)}">${escapeAttr(signer.label)}</option>`).join("");
+      if (!signers.some(signer => String(signer.id) === String(selectedSigner))) selectedSigner = "";
+      // No silent default: a take filed under the wrong signer is expensive to
+      // find again, so the first choice on a machine is made by hand. It is
+      // remembered afterwards, and the placeholder does not come back.
+      signerSelect.innerHTML = (selectedSigner ? "" : `<option value="">choose a signer</option>`) + options;
+      signerSelect.value = selectedSigner;
+      localStorage.setItem("signerId", selectedSigner);
+
+      signerFilter.innerHTML = `<option value="">All signers</option>` + options;
+      // A scope pointing at a signer the server no longer lists would filter
+      // every word out of the sidebar with nothing on screen to explain it.
+      if (signers.some(signer => String(signer.id) === String(signerScope))) {
+        signerFilter.value = String(signerScope);
+      } else {
+        signerScope = "";
+      }
+      recordSignerPill.textContent = selectedSigner ? signerName(selectedSigner) : "signer -";
+    }
+
     function updateRecordStatus(status = lastStatus) {
       const item = selectedLibraryItem();
+      const mine = takesFor(item, selectedSigner).length;
       if (status?.reopening) {
         recordStatusText.textContent = "Reopening cameras";
         recordStatusDetail.textContent = "Settings were saved. Camera previews will return when the devices are ready.";
@@ -2222,14 +2507,22 @@ APP_HTML = r"""<!doctype html>
       } else if (status?.recording) {
         const label = item?.word || status.vocab || "selected word";
         recordStatusText.textContent = `Recording ${label}`;
-        recordStatusDetail.textContent = item ? `${item.sequence}. ${item.vocab_id}` : status.vocab;
+        recordStatusDetail.textContent = `${item ? `${item.sequence}. ${item.vocab_id}` : status.vocab} · ${status.signer_label}`;
         recordTimer.textContent = formatDuration(status.duration);
         recordTakePill.textContent = `take ${String(status.take).padStart(3, "0")}`;
+        recordSignerPill.textContent = status.signer_label;
       } else {
-        recordStatusText.textContent = "Ready";
-        recordStatusDetail.textContent = item ? `${item.sequence}. ${item.word} · ${item.vocab_id}` : "Choose a word and press Record.";
+        recordStatusText.textContent = selectedSigner ? "Ready" : "Choose a signer";
+        recordStatusDetail.textContent = !selectedSigner
+          ? "Every take is filed under a signer ID, so one has to be chosen before recording."
+          : (item
+            ? `${item.sequence}. ${item.word} · ${item.vocab_id} · ${mine} take(s) by this signer, ${item.takes.length} in total`
+            : "Choose a word and press Record.");
         recordTimer.textContent = "00:00.0";
-        recordTakePill.textContent = item?.takes?.length ? `${item.takes.length} take(s)` : "take -";
+        // Count, not "next take": rejected numbers are never reused, so the
+        // next one is not always one past the last.
+        recordTakePill.textContent = mine ? `${mine} take(s)` : "take -";
+        recordSignerPill.textContent = selectedSigner ? signerName(selectedSigner) : "signer -";
       }
     }
 
@@ -2283,24 +2576,61 @@ APP_HTML = r"""<!doctype html>
 
     recordBtn.addEventListener("click", async () => {
       try {
-        const payload = await postJson("/api/start", {vocab: wordSelect.value});
+        const payload = await postJson("/api/start", {vocab: wordSelect.value, signer: selectedSigner});
         clearActionError();
         showActionNotice("Recording started, with warnings", payload.warnings);
         setRecording(true);
         recordStatusText.textContent = `Recording ${payload.word}`;
-        recordStatusDetail.textContent = `${payload.vocab_id}`;
+        recordStatusDetail.textContent = `${payload.vocab_id} · ${payload.signer_label}`;
         recordTakePill.textContent = `take ${String(payload.take).padStart(3, "0")}`;
+        recordSignerPill.textContent = payload.signer_label;
       } catch (error) {
         showActionError("Could not start recording", error.message);
+      }
+    });
+
+    signerSelect.addEventListener("change", () => {
+      selectedSigner = signerSelect.value;
+      localStorage.setItem("signerId", selectedSigner);
+      // Rebuild rather than just re-read: choosing a signer retires the
+      // placeholder option, which must not be reachable again.
+      renderSignerControls();
+      renderRecordWordSelect();
+      renderProgressSummary();
+      updateRecordStatus();
+      setRecording(Boolean(lastStatus?.recording), Boolean(lastStatus?.reopening));
+    });
+
+    document.getElementById("addSignerBtn").addEventListener("click", async () => {
+      const answer = prompt("New signer ID (a whole number). Leave blank for the next free one.");
+      if (answer === null) return;
+      try {
+        const payload = await postJson("/api/signers", {signer: answer.trim()});
+        clearActionError();
+        signers = payload.signers;
+        selectedSigner = String(payload.signer);
+        renderSignerControls();
+        renderRecordWordSelect();
+        renderProgressSummary();
+        updateRecordStatus();
+        setRecording(Boolean(lastStatus?.recording), Boolean(lastStatus?.reopening));
+      } catch (error) {
+        showActionError("Could not add that signer", error.message);
       }
     });
 
     stopBtn.addEventListener("click", async () => {
       try {
         const payload = await postJson("/api/stop");
-        clearActionError();
         setRecording(false);
         recordStatusText.textContent = `Saved ${payload.files.length} files`;
+        // A frozen angle is not a warning: the take is unusable and the signer
+        // is still in the room, so it goes in the red banner and stays there.
+        if (payload.stalled?.length) {
+          showActionError("Re-record this take", payload.stalled.join(" | "));
+        } else {
+          clearActionError();
+        }
         loadLibrary().catch(reportFailure("Could not refresh the word list"));
       } catch (error) {
         showActionError("Could not stop recording", error.message);
@@ -2616,8 +2946,10 @@ APP_HTML = r"""<!doctype html>
     async function loadLibrary() {
       const payload = await getJson("/api/library");
       library = payload.vocabs;
+      signers = payload.signers || [];
+      renderSignerControls();
       if (!selectedWord || !library.some(item => item.slug === selectedWord)) {
-        selectedWord = library.find(item => item.status !== "done")?.slug || library[0]?.slug || "";
+        selectedWord = library.find(item => item.status !== "recorded")?.slug || library[0]?.slug || "";
       }
       renderRecordWordSelect();
       renderProgressSummary();
@@ -2632,10 +2964,10 @@ APP_HTML = r"""<!doctype html>
       updateRecordStatus();
     }
 
+    // A word is recorded or it is not. There is no approval step, so nothing
+    // here reports on how good the footage is -- only on whether it exists.
     function statusLabel(status) {
-      if (status === "done") return "done";
-      if (status === "needs_review") return "needs review";
-      if (status === "needs_recording") return "retake needed";
+      if (status === "recorded") return "recorded";
       if (status === "not_recorded") return "not recorded";
       return status || "unknown";
     }
@@ -2646,18 +2978,25 @@ APP_HTML = r"""<!doctype html>
     }
 
     function renderProgressSummary() {
-      const total = library.filter(item => item.sequence).length;
-      const done = library.filter(item => item.status === "done").length;
-      const recorded = library.filter(item => item.takes.length > 0).length;
-      const mandatoryDone = library.filter(item => item.mandatory === "yes" && item.status === "done").length;
-      const mandatoryTotal = library.filter(item => item.mandatory === "yes").length;
-      progressSummary.textContent = `${done}/${total} words accepted | ${recorded}/${total} recorded | mandatory ${mandatoryDone}/${mandatoryTotal} accepted`;
+      const listed = library.filter(item => item.sequence);
+      const total = listed.length;
+      const recorded = listed.filter(item => item.takes.length > 0).length;
+      const mine = listed.filter(item => takesFor(item, selectedSigner).length > 0).length;
+      const mandatoryTotal = listed.filter(item => item.mandatory === "yes").length;
+      const mandatoryDone = listed.filter(item => item.mandatory === "yes" && item.takes.length > 0).length;
+      const signerPart = selectedSigner ? ` | ${signerName(selectedSigner)}: ${mine}/${total}` : "";
+      progressSummary.textContent =
+        `${recorded}/${total} words recorded${signerPart} | mandatory ${mandatoryDone}/${mandatoryTotal}`;
     }
 
     function renderRecordWordSelect() {
-      wordSelect.innerHTML = library.filter(item => item.sequence).map(item => (
-        `<option value="${escapeAttr(item.slug)}" ${item.slug === selectedWord ? "selected" : ""}>${escapeAttr(item.sequence)}. ${escapeAttr(item.word)} · ${escapeAttr(item.vocab_id)} · ${statusLabel(item.status)}</option>`
-      )).join("");
+      wordSelect.innerHTML = library.filter(item => item.sequence).map(item => {
+        const mine = takesFor(item, selectedSigner).length;
+        const counts = item.takes.length
+          ? `${item.takes.length} take(s), ${mine} by this signer`
+          : "not recorded";
+        return `<option value="${escapeAttr(item.slug)}" ${item.slug === selectedWord ? "selected" : ""}>${escapeAttr(item.sequence)}. ${escapeAttr(item.word)} · ${escapeAttr(item.vocab_id)} · ${escapeAttr(counts)}</option>`;
+      }).join("");
       const item = library.find(entry => entry.slug === wordSelect.value);
       if (item) setStatusPill(selectedWordStatus, item.status);
       updateRecordStatus();
@@ -2679,9 +3018,12 @@ APP_HTML = r"""<!doctype html>
     }
 
     function matchesFilter(item) {
+      const takes = takesFor(item, signerScope);
       if (activeFilter === "all") return true;
-      if (activeFilter === "recorded") return item.takes.length > 0;
-      return item.status === activeFilter;
+      if (activeFilter === "recorded") return takes.length > 0;
+      if (activeFilter === "not_recorded") return takes.length === 0;
+      if (activeFilter === "incomplete") return takes.some(take => take.complete === false);
+      return true;
     }
 
     function matchesSearch(item) {
@@ -2703,18 +3045,25 @@ APP_HTML = r"""<!doctype html>
       }
       for (const item of items) {
         const button = document.createElement("button");
-        button.innerHTML = `<span>${escapeAttr(item.sequence ? `${item.sequence}. ` : "")}${escapeAttr(item.word || item.name)}</span><br><span class="hint">${escapeAttr(item.vocab_id || item.slug)} · ${statusLabel(item.status)} · ${item.takes.length} take(s)</span>`;
+        const takes = takesFor(item, signerScope);
+        const who = item.signers?.length ? ` · signers ${item.signers.join(", ")}` : "";
+        const scope = signerScope ? ` for ${signerName(signerScope)}` : who;
+        button.innerHTML = `<span>${escapeAttr(item.sequence ? `${item.sequence}. ` : "")}${escapeAttr(item.word || item.name)}</span><br><span class="hint">${escapeAttr(item.vocab_id || item.slug)} · ${takes.length} take(s)${escapeAttr(scope)}</span>`;
         button.classList.toggle("active", item.slug === selectedWord);
         button.addEventListener("click", () => {
           selectedWord = item.slug;
-          renderWordList();
-          updateTakeSelect();
-          renderReview(true);
-          renderRecordWordSelect();
-          updateRecordStatus();
+          refreshSelection(true);
         });
         wordList.append(button);
       }
+    }
+
+    function refreshSelection(autoplay = false) {
+      renderWordList();
+      updateTakeSelect();
+      renderReview(autoplay);
+      renderRecordWordSelect();
+      updateRecordStatus();
     }
 
     document.querySelectorAll("[data-filter]").forEach(button => {
@@ -2723,12 +3072,16 @@ APP_HTML = r"""<!doctype html>
         document.querySelectorAll("[data-filter]").forEach(item => item.classList.toggle("active", item === button));
         const first = filteredLibrary()[0];
         selectedWord = first ? first.slug : "";
-        renderWordList();
-        updateTakeSelect();
-        renderReview();
-        renderRecordWordSelect();
-        updateRecordStatus();
+        refreshSelection();
       });
+    });
+
+    signerFilter.addEventListener("change", () => {
+      signerScope = signerFilter.value;
+      if (!filteredLibrary().some(item => item.slug === selectedWord)) {
+        selectedWord = filteredLibrary()[0]?.slug || "";
+      }
+      refreshSelection();
     });
 
     reviewSearch.addEventListener("input", () => {
@@ -2738,33 +3091,42 @@ APP_HTML = r"""<!doctype html>
         const first = filteredLibrary()[0];
         selectedWord = first ? first.slug : "";
       }
-      renderWordList();
-      updateTakeSelect();
-      renderReview();
-      renderRecordWordSelect();
-      updateRecordStatus();
+      refreshSelection();
     });
 
-    function updateTakeSelect() {
+    function visibleTakes() {
       const vocab = library.find(item => item.slug === selectedWord);
-      takeSelect.innerHTML = vocab ? vocab.takes.map(take => {
-        const name = `take ${String(take.take).padStart(3, "0")}`;
-        const note = take.complete === false ? ` - incomplete, ${take.angles}/${take.expected_angles} angles` : "";
-        return `<option value="${take.take}">${escapeAttr(name + note)}</option>`;
-      }).join("") : "";
+      return vocab ? takesFor(vocab, signerScope) : [];
+    }
+
+    // The word the take dropdown was last built for. A key like "1:1" exists
+    // for almost every word, so the selection may only be carried over when the
+    // word has not changed underneath it.
+    let takeListSlug = "";
+
+    function updateTakeSelect() {
+      const previous = takeListSlug === selectedWord ? takeSelect.value : "";
+      takeListSlug = selectedWord;
+      const takes = visibleTakes();
+      // Grouped by signer: take numbers restart per person, so a flat list
+      // would show several "take 001" entries with nothing to tell them apart.
+      const groups = new Map();
+      for (const take of takes) {
+        if (!groups.has(take.signer_label)) groups.set(take.signer_label, []);
+        groups.get(take.signer_label).push(take);
+      }
+      takeSelect.innerHTML = [...groups].map(([label, group]) => (
+        `<optgroup label="${escapeAttr(label)}">` + group.map(take => {
+          const name = `take ${String(take.take).padStart(3, "0")}`;
+          const note = take.complete === false ? ` - incomplete, ${take.angles}/${take.expected_angles} angles` : "";
+          return `<option value="${escapeAttr(take.key)}">${escapeAttr(name + note)}</option>`;
+        }).join("") + `</optgroup>`
+      )).join("");
+      if (previous && takes.some(take => take.key === previous)) takeSelect.value = previous;
     }
 
     function selectedTake() {
-      const vocab = library.find(item => item.slug === selectedWord);
-      if (!vocab) return null;
-      return vocab.takes.find(take => String(take.take) === String(takeSelect.value)) || null;
-    }
-
-    function nextNeedsReviewSlug(excludeSlug = "") {
-      const visible = filteredLibrary().find(item => item.slug !== excludeSlug && item.status === "needs_review" && item.takes.length > 0);
-      if (visible) return visible.slug;
-      const global = library.find(item => item.slug !== excludeSlug && item.status === "needs_review" && item.takes.length > 0);
-      return global?.slug || "";
+      return visibleTakes().find(take => take.key === takeSelect.value) || null;
     }
 
     function renderReview(autoplay = false) {
@@ -2778,17 +3140,22 @@ APP_HTML = r"""<!doctype html>
       reviewWordStatus.classList.toggle("hidden", !vocab);
       if (vocab) setStatusPill(reviewWordStatus, vocab.status);
       reviewWordTitle.textContent = vocab?.word || "Choose a word";
-      reviewWordMeta.textContent = vocab ? `${vocab.sequence}. ${vocab.vocab_id} | ${vocab.takes.length} take(s)` : "";
+      const rejected = Number(vocab?.rejected_takes || 0);
+      reviewWordMeta.textContent = vocab
+        ? `${vocab.sequence}. ${vocab.vocab_id} | ${takesFor(vocab, signerScope).length} take(s)`
+          + (vocab.signers?.length ? ` | signers ${vocab.signers.join(", ")}` : "")
+          + (rejected ? ` | ${rejected} in garbage` : "")
+        : "";
       if (!take || take.files.length === 0) {
-        const message = vocab ? `${vocab.word} has no reviewable take selected.` : "No recorded word selected.";
+        const message = vocab ? `${vocab.word} has no take selected.` : "No recorded word selected.";
         reviewVideos.innerHTML = `<div class="review-empty">${escapeAttr(message)}</div>`;
         reviewStatus.textContent = vocab ? statusLabel(vocab.status) : "";
         return;
       }
       const incomplete = take.complete === false
-        ? ` · INCOMPLETE: only ${take.angles} of ${take.expected_angles} angles were saved, re-record or delete this take`
+        ? ` · INCOMPLETE: only ${take.angles} of ${take.expected_angles} angles were saved, re-record or reject this take`
         : "";
-      reviewStatus.textContent = `${vocab?.word || selectedWord} · take ${String(take.take).padStart(3, "0")} · ${statusLabel(vocab?.status)}${vocab?.accepted_take ? ` · accepted take ${String(vocab.accepted_take).padStart(3, "0")}` : ""}${incomplete}`;
+      reviewStatus.textContent = `${vocab?.word || selectedWord} · ${take.signer_label} · take ${String(take.take).padStart(3, "0")} · recorded ${take.modified_at.replace("T", " ")}${incomplete}`;
       for (const file of take.files) {
         const wrap = document.createElement("section");
         wrap.className = "camera";
@@ -2831,43 +3198,28 @@ APP_HTML = r"""<!doctype html>
       });
     });
 
-    async function reviewSelectedTake(accepted) {
-      const currentSlug = selectedWord;
-      const take = selectedTake();
-      if (!selectedWord || !take) return;
-      try {
-        await postJson("/api/review", {slug: selectedWord, take: take.take, accepted});
-        clearActionError();
-      } catch (error) {
-        showActionError(accepted ? "Could not accept this take" : "Could not reject this take", error.message);
-        return;
-      }
-      await loadLibrary().catch(reportFailure("Could not refresh the word list"));
-      selectedWord = nextNeedsReviewSlug(currentSlug);
-      renderWordList();
-      updateTakeSelect();
-      renderReview(false);
-      renderRecordWordSelect();
-      updateRecordStatus();
-    }
-
-    document.getElementById("acceptTakeBtn").addEventListener("click", () => reviewSelectedTake(true));
-    document.getElementById("rejectTakeBtn").addEventListener("click", () => reviewSelectedTake(false));
-    document.getElementById("deleteTakeBtn").addEventListener("click", async () => {
+    document.getElementById("rejectTakeBtn").addEventListener("click", async () => {
       const take = selectedTake();
       const vocab = library.find(item => item.slug === selectedWord);
       if (!selectedWord || !take || !vocab) return;
-      const label = `${vocab.word} take ${String(take.take).padStart(3, "0")}`;
-      if (!confirm(`Delete ${label}? This removes the video files and updates the CSV.`)) return;
+      const label = `${vocab.word} · ${take.signer_label} · take ${String(take.take).padStart(3, "0")}`;
+      if (!confirm(`Reject ${label}?\n\nThe videos move to the garbage folder, so nothing is lost and they can be moved back by hand.`)) return;
       try {
-        await postJson("/api/delete_take", {slug: selectedWord, take: take.take});
+        const payload = await postJson("/api/reject_take", {
+          slug: selectedWord,
+          signer: take.signer ?? "",
+          take: take.take,
+        });
         clearActionError();
+        showActionNotice("Take rejected", [`${label} moved to ${payload.garbage_root}`]);
       } catch (error) {
-        showActionError(`Could not delete ${label}`, error.message);
+        showActionError(`Could not reject ${label}`, error.message);
         return;
       }
+      // loadLibrary() redraws everything and leaves selectedWord alone, so the
+      // reviewer stays on this word and lands on its next remaining take --
+      // which is what they want to look at after throwing one out.
       await loadLibrary().catch(reportFailure("Could not refresh the word list"));
-      renderReview(false);
     });
 
     async function boot() {
@@ -2891,33 +3243,39 @@ def json_bytes(payload: dict[str, Any]) -> bytes:
     return json.dumps(payload, indent=None).encode("utf-8")
 
 
+def vocab_entry(row: dict[str, str], progress: dict[str, dict[str, str]]) -> dict[str, Any]:
+    """A word with nothing recorded for it yet."""
+    saved = progress.get(row["slug"], {})
+    return {
+        "slug": row["slug"],
+        "name": row["word"],
+        "word": row["word"],
+        "vocab_id": row["vocab_id"],
+        "sequence": row["sequence"],
+        "set_no": row["set_no"],
+        "mandatory": row["mandatory"],
+        "status": saved.get("status", "not_recorded"),
+        "rejected_takes": saved.get("rejected_takes", "0"),
+        "signers": [],
+        "takes": [],
+    }
+
+
 def scan_library(include_progress: bool = True) -> list[dict[str, Any]]:
     root = output_root()
     vocab_map = vocabulary_by_slug()
     progress = sync_progress_csv() if include_progress else read_progress_rows()
     if not root.exists():
-        return [
-            {
-                "slug": row["slug"],
-                "name": row["word"],
-                "word": row["word"],
-                "vocab_id": row["vocab_id"],
-                "sequence": row["sequence"],
-                "set_no": row["set_no"],
-                "mandatory": row["mandatory"],
-                "status": progress.get(row["slug"], {}).get("status", "not_recorded"),
-                "accepted_take": progress.get(row["slug"], {}).get("accepted_take", ""),
-                "takes": [],
-            }
-            for row in load_vocabulary()
-        ]
+        return [vocab_entry(row, progress) for row in load_vocabulary()]
 
     by_slug: dict[str, dict[str, Any]] = {}
     take_pattern = re.compile(r"_take_(\d+)\.")
     folder_to_label = {camera["folder"]: camera["display_name"] for camera in config.CAMERAS}
     folder_order = {camera["folder"]: index for index, camera in enumerate(config.CAMERAS)}
     for vocab_dir in sorted(path for path in root.iterdir() if path.is_dir()):
-        takes: dict[int, list[dict[str, Any]]] = {}
+        # Keyed by signer as well as take number: the same word signed by two
+        # people is two separate sets of takes, both of which count.
+        takes: dict[tuple[int | None, int], list[dict[str, Any]]] = {}
         for file_path in sorted(vocab_dir.rglob(f"*{config.VIDEO_EXTENSION}")):
             match = take_pattern.search(file_path.name)
             if not match:
@@ -2925,19 +3283,41 @@ def scan_library(include_progress: bool = True) -> list[dict[str, Any]]:
             take = int(match.group(1))
             folder = file_path.parent.name
             rel = file_path.relative_to(root)
-            takes.setdefault(take, []).append(
+            # Takes recorded before signers existed sit one level higher, with
+            # the word folder where the signer folder now goes.
+            signer = signer_from_dir(file_path.parent.parent.name)
+            takes.setdefault((signer, take), []).append(
                 {
                     "name": file_path.name,
                     "label": folder_to_label.get(folder, folder),
                     "order": folder_order.get(folder, 99),
                     "path": str(file_path),
                     "url": f"/proxy/{quote(str(rel))}",
+                    "modified_at": datetime.fromtimestamp(file_path.stat().st_mtime).isoformat(timespec="seconds"),
                 }
             )
         slug = vocab_dir.name
         vocab = vocab_map.get(slug)
         if takes:
             row = progress.get(slug, {})
+            entries = [
+                {
+                    "signer": signer,
+                    "signer_label": signer_label(signer),
+                    # One value the take dropdown can round-trip, so the client
+                    # never has to rebuild the (signer, take) pair by hand.
+                    "key": f"{signer or ''}:{take}",
+                    "take": take,
+                    "files": sorted(files, key=lambda item: (item["order"], item["label"])),
+                    # A take missing an angle cannot be reviewed or used.
+                    "angles": len(files),
+                    "expected_angles": len(config.CAMERAS),
+                    "complete": len(files) >= len(config.CAMERAS),
+                    "modified_at": max(item["modified_at"] for item in files),
+                }
+                # Unassigned takes sort first, then by signer, then by take.
+                for (signer, take), files in sorted(takes.items(), key=lambda item: (item[0][0] or 0, item[0][1]))
+            ]
             by_slug[slug] = {
                 "slug": slug,
                 "name": vocab["word"] if vocab else slug,
@@ -2947,38 +3327,13 @@ def scan_library(include_progress: bool = True) -> list[dict[str, Any]]:
                 "set_no": vocab["set_no"] if vocab else "",
                 "mandatory": vocab["mandatory"] if vocab else "",
                 "status": row.get("status", "unlisted"),
-                "accepted_take": row.get("accepted_take", ""),
-                "rejected_takes": row.get("rejected_takes", ""),
-                "takes": [
-                    {
-                        "take": take,
-                        "files": sorted(files, key=lambda item: (item["order"], item["label"])),
-                        # A take missing an angle cannot be reviewed or used.
-                        "angles": len(files),
-                        "expected_angles": len(config.CAMERAS),
-                        "complete": len(files) >= len(config.CAMERAS),
-                    }
-                    for take, files in sorted(takes.items())
-                ],
+                "rejected_takes": row.get("rejected_takes", "0"),
+                "signers": sorted({entry["signer"] for entry in entries if entry["signer"]}),
+                "takes": entries,
             }
 
     for vocab in load_vocabulary():
-        by_slug.setdefault(
-            vocab["slug"],
-            {
-                "slug": vocab["slug"],
-                "name": vocab["word"],
-                "word": vocab["word"],
-                "vocab_id": vocab["vocab_id"],
-                "sequence": vocab["sequence"],
-                "set_no": vocab["set_no"],
-                "mandatory": vocab["mandatory"],
-                "status": progress.get(vocab["slug"], {}).get("status", "not_recorded"),
-                "accepted_take": progress.get(vocab["slug"], {}).get("accepted_take", ""),
-                "rejected_takes": progress.get(vocab["slug"], {}).get("rejected_takes", ""),
-                "takes": [],
-            },
-        )
+        by_slug.setdefault(vocab["slug"], vocab_entry(vocab, progress))
 
     return sorted(by_slug.values(), key=lambda item: int(float(item.get("sequence") or 999999)))
 
@@ -3099,7 +3454,10 @@ class RecorderHandler(BaseHTTPRequestHandler):
             self.send_json({"ok": True, **current_settings()})
             return
         if parsed.path == "/api/library":
-            self.send_json({"ok": True, "vocabs": scan_library()})
+            self.send_json({"ok": True, "vocabs": scan_library(), "signers": signer_options()})
+            return
+        if parsed.path == "/api/signers":
+            self.send_json({"ok": True, "signers": signer_options()})
             return
         if parsed.path == "/api/vocabulary":
             self.send_json({"ok": True, "vocabulary": load_vocabulary(), "progress": list(sync_progress_csv().values())})
@@ -3119,7 +3477,14 @@ class RecorderHandler(BaseHTTPRequestHandler):
         try:
             payload = self.read_json()
             if self.path == "/api/start":
-                self.send_json({"ok": True, **STATE.start_recording(str(payload.get("vocab", "")))})
+                self.send_json({
+                    "ok": True,
+                    **STATE.start_recording(str(payload.get("vocab", "")), payload.get("signer")),
+                })
+                return
+            if self.path == "/api/signers":
+                signer = add_signer(payload.get("signer"))
+                self.send_json({"ok": True, "signer": signer, "signers": signer_options()})
                 return
             if self.path == "/api/stop":
                 self.send_json({"ok": True, **STATE.stop_recording()})
@@ -3155,18 +3520,11 @@ class RecorderHandler(BaseHTTPRequestHandler):
                 STATE.reopen_cameras_background()
                 self.send_json({"ok": True, "reopening": True})
                 return
-            if self.path == "/api/review":
-                row = update_take_review(
+            if self.path == "/api/reject_take":
+                raw_signer = str(payload.get("signer", "")).strip()
+                result = reject_take(
                     sanitize_vocab(str(payload.get("slug", ""))),
-                    int(payload.get("take", 0)),
-                    bool(payload.get("accepted", False)),
-                    str(payload.get("reviewer", "")),
-                )
-                self.send_json({"ok": True, "progress": row})
-                return
-            if self.path == "/api/delete_take":
-                result = delete_take(
-                    sanitize_vocab(str(payload.get("slug", ""))),
+                    parse_signer(raw_signer) if raw_signer else None,
                     int(payload.get("take", 0)),
                 )
                 self.send_json({"ok": True, **result})
@@ -3194,7 +3552,13 @@ class RecorderHandler(BaseHTTPRequestHandler):
                 data = placeholder_jpeg("Reopening cameras..." if STATE.reopening else "Camera not open")
             else:
                 frame = worker.latest_frame()
-                data = placeholder_jpeg("Waiting for frame") if frame is None else self.encode_preview(frame)
+                if frame is not None:
+                    data = self.encode_preview(frame)
+                else:
+                    stalled = worker.stalled_for()
+                    data = placeholder_jpeg(
+                        f"NO FRAMES FOR {stalled:.0f}s" if stalled else "Waiting for frame"
+                    )
             try:
                 self.wfile.write(b"--frame\r\n")
                 self.wfile.write(b"Content-Type: image/jpeg\r\n")

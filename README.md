@@ -12,16 +12,18 @@ uses the next free port.
 
 ## Pages
 
-`Record` shows the three live webcam previews. Choose a word from the spreadsheet
-vocabulary list, press `Record`, perform the gesture, then press `Stop`. The
-recording status and elapsed time are shown above the camera previews.
+`Record` shows the three live webcam previews. Choose the **signer** and a word
+from the spreadsheet vocabulary list, press `Record`, perform the gesture, then
+press `Stop`. The recording status and elapsed time are shown above the camera
+previews.
 
 `Review` reads the `recordings/` folder directly: choose a word, choose a take,
-play the left/middle/right videos together, then mark the take `Accept` or
-`Reject`. Use the search box or status filters to show only words such as
-`Not Recorded`, `Needs Review`, or `Done`. Accepted words are marked done in
-`recording_progress.csv`. `Delete Take` removes the selected take's video files
-and updates `recording_progress.csv`.
+and play the left/middle/right videos together. There is nothing to approve — a
+word either has video or it does not, and every take under `recordings/` counts.
+`Reject Take` **moves** the selected take to `garbage/` rather than deleting it,
+which is the only thing that takes a take out of the count. Use the search box,
+the signer filter, or the `Not Recorded` / `Recorded` / `Incomplete` filters to
+narrow the word list.
 
 `Settings` lets you change camera source, output folder, width, height, FPS, and
 FourCC for each camera by selecting detected devices and supported camera modes.
@@ -33,17 +35,63 @@ and the Linux rig's `/dev/v4l/by-id/...` paths, so saving settings on a laptop
 never breaks anyone else's camera mapping. Delete the local file to fall back to
 the committed defaults.
 
+## Signers
+
+Every take is attributed to a signer, identified by a plain number — no name, no
+gender, nothing else. The Record page will not start a take until one is chosen,
+because the signer is part of the path and a take that arrives without one has
+nowhere to go.
+
+`+ Signer` registers another ID; leave the prompt blank to take the next unused
+number. The list lives in `signers.csv` and is safe to commit. Any signer folder
+already present under `recordings/` is offered too, so footage copied in from
+another machine keeps its own numbering instead of quietly starting a second set
+of takes under a new ID.
+
+The same word signed by several people gives several equally valid sets of takes,
+so **take numbers run per signer**: signer 1 and signer 2 both start at take 1
+for the same word and neither has to know about the other.
+
 ## Output
 
-Files are saved as separate videos under the spreadsheet `VOCAB ID` slug:
+Files are saved as separate videos under the spreadsheet `VOCAB ID` slug, one
+folder per signer:
 
 ```text
-recordings/vocab_g1_id0341/left_angle/vocab_g1_id0341_left_angle_take_001.mp4
-recordings/vocab_g1_id0341/middle_angle/vocab_g1_id0341_middle_angle_take_001.mp4
-recordings/vocab_g1_id0341/right_angle/vocab_g1_id0341_right_angle_take_001.mp4
+recordings/vocab_g1_id0341/signer_02/left_angle/vocab_g1_id0341_signer_02_left_angle_take_001.mp4
+recordings/vocab_g1_id0341/signer_02/middle_angle/vocab_g1_id0341_signer_02_middle_angle_take_001.mp4
+recordings/vocab_g1_id0341/signer_02/right_angle/vocab_g1_id0341_signer_02_right_angle_take_001.mp4
 ```
 
-Recording the same vocab again automatically uses the next take number.
+Recording the same word as the same signer automatically uses the next take
+number. Numbers are never reused: `garbage/` is counted too, so a rejected take
+and the take that replaced it stay distinguishable.
+
+Recordings made before signers existed sit one level higher, with no signer
+folder. They are read and reviewed as normal and shown as `unassigned`. To adopt
+one into a signer, move its angle folders down a level:
+
+```bash
+mkdir -p recordings/vocab_g1_id0276/signer_01
+mv recordings/vocab_g1_id0276/*_angle recordings/vocab_g1_id0276/signer_01/
+```
+
+The filename is not what identifies the signer — the folder is — so files moved
+this way need no renaming.
+
+## Rejecting A Take
+
+`Reject Take` moves all three angles to `garbage/`, mirroring the path they had
+under `recordings/`:
+
+```text
+garbage/vocab_g1_id0341/signer_02/left_angle/vocab_g1_id0341_signer_02_left_angle_take_003.mp4
+```
+
+The files are **moved, not copied**: one take never exists in two places. Nothing
+records the rejection anywhere else, because the file's location *is* the record
+— move a folder back under `recordings/` and the take is live again. `garbage/`
+is ignored by Git but it holds real footage, so do not empty it without looking.
 
 ## Splitting Takes Into Repetitions
 
@@ -71,11 +119,13 @@ Output goes to `segments/`, named by word rather than ID so files are usable
 without a lookup. Originals are never modified:
 
 ```text
-segments/ศ_VOCAB_G1_ID0341/left_angle/ศ_VOCAB_G1_ID0341_left_angle_take_001_rep_01.mp4
-segments/ศ_VOCAB_G1_ID0341/take_001.segments.json
+segments/ศ_VOCAB_G1_ID0341/signer_02/left_angle/ศ_VOCAB_G1_ID0341_signer_02_left_angle_take_001_rep_01.mp4
+segments/ศ_VOCAB_G1_ID0341/signer_02/take_001.segments.json
 ```
 
-Only the accepted take is processed; pass `--all-takes` for the rest. Anything
+Every take under `recordings/` is processed, for every signer — rejected takes
+are in `garbage/` and are skipped by virtue of being there. Pass `--signer 2`
+(repeatable) to limit a run to one person. Anything
 that does not resolve to exactly three repetitions is marked `needs_manual` and
 left for you: edit the frame numbers in the JSON and re-run with `--from-json`
 to re-cut without re-detecting. `--contact-sheet` writes a thumbnail strip at
@@ -97,12 +147,18 @@ The Record page displays the actual mode OpenCV got from the camera.
 
 `vocabulary.csv` is generated from `run-check_วิดีโอ500คำ_ชุดละ10คำ.xlsx`.
 
-`recording_progress.csv` is safe to commit and share with teammates. It tracks:
+`recording_progress.csv` is safe to commit and share with teammates. Every column
+is derived from what is on disk, so it can be deleted and rebuilt at any time. It
+tracks, per word:
 
-- how many takes exist for each word
-- accepted take
-- rejected takes
-- current status
+- `takes` — how many complete takes exist
+- `signers` — which signers have one
+- `rejected_takes` — how many sit in `garbage/`
+- `status` — `recorded` or `not_recorded`, nothing in between
+- `updated_at` — when the newest take was written
+
+`signers.csv` is the list of signer IDs the Record page offers, and is also safe
+to commit.
 
 `recordings/` is ignored and should not be committed, with one exception:
 `recordings/vocab_g1_id0276/` is committed as an example of the expected
@@ -122,8 +178,10 @@ E:/sign-recordings
 /Volumes/DRIVE/sign-recordings
 ```
 
-This keeps `vocabulary.csv` and `recording_progress.csv` shareable while avoiding
-huge video files in Git.
+This keeps `vocabulary.csv`, `signers.csv` and `recording_progress.csv` shareable
+while avoiding huge video files in Git. `GARBAGE_ROOT` follows: a relative path
+lands beside `OUTPUT_ROOT`, so rejecting a take on a drive-backed rig renames the
+files on that drive instead of copying them to the system disk.
 
 ## Review Playback
 
@@ -193,12 +251,37 @@ None of this applies to Linux. V4L2 does honour the format request, MJPG is what
 makes 1080p30 fit on USB 2.0 there, and the mode list is left exactly as the
 driver reports it.
 
+### When a camera drops off mid-session
+
+A USB camera that disconnects does not report an error — `capture.read()` simply
+starts failing, forever, while the last good frame stays in memory. Left alone
+that is the worst failure this app can have: the preview holds a still image
+that looks like someone sitting quietly, the live fps keeps showing its last
+healthy number, and a take records that one frame over and over into a file of
+exactly the right length. Three files land, the take counts as complete, and
+nothing looks wrong until someone plays it.
+
+So frames are timed on the wall clock, not on arrival. After
+`CAMERA_STALL_SECONDS` (default 1.5) with nothing delivered:
+
+- the live fps falls to `0.0` instead of freezing at its last value
+- the preview replaces the stale frame with `NO FRAMES FOR Ns`
+- the camera's line on the Record page turns red
+- starting a take is refused, naming the camera
+- a stall *during* a take is reported the moment you press Stop, in the red
+  banner, so it is caught while the signer is still in the chair
+
+The take is still written and still frame-aligned — padding continues through
+the stall on purpose, because a file that stopped short would break the frame
+alignment `segment_takes.py` depends on. Reject it and record it again.
+
 ### Reading the live fps
 
-The `live` figure on the Record page counts frames actually delivered, but it is
-a single one-second window refreshed once a second -- so the first reading after
+The `live` figure on the Record page counts frames actually delivered over a
+single one-second window, refreshed once a second -- so the first reading after
 the cameras open covers their warm-up and reads far too low. Give it ten seconds
-before believing it.
+before believing it. A reading of `0.0` is not warm-up: that camera is delivering
+nothing at all.
 
 For ground truth, record a few seconds and count how many frames in the file are
 distinct. `_record_loop` writes on a wall clock and repeats the most recent frame

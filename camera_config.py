@@ -31,6 +31,14 @@ MIN_HEIGHT = 720
 MIN_FPS = 24
 ENFORCE_QUALITY_FLOOR = False
 
+# How long a camera may deliver nothing before the app calls it stalled and
+# stops trusting it. A camera that drops off the USB bus goes on returning
+# failed reads forever while the last good frame sits in memory, so without a
+# timeout the preview looks live and a take records that frame over and over.
+# Keep this well above the gap between frames (42ms at 24fps) and well below
+# the length of a take.
+CAMERA_STALL_SECONDS = 1.5
+
 # Preferred mode. Settings picks the closest match to this that a camera can do.
 PREFERRED_WIDTH = 1920
 PREFERRED_HEIGHT = 1080
@@ -88,11 +96,32 @@ PREVIEW_FPS = 15
 # "/media/naradon/DRIVE/sign-recordings" on Linux.
 #
 # Files are saved like:
-# recordings/hello/left_angle/hello_left_angle_take_001.mp4
+# recordings/hello/signer_02/left_angle/hello_signer_02_left_angle_take_001.mp4
 OUTPUT_ROOT = 'recordings'
 VIDEO_EXTENSION = '.mp4'
 VIDEO_CODEC = 'mp4v'
 TAKE_DIGITS = 3
+
+# Signers.
+# Every take is attributed to a signer, identified by a plain number chosen on
+# the Record page before recording starts. The same word signed by two people
+# gives two equally valid sets of takes, so take numbers run per signer and the
+# signer sits in the path.
+#
+# signers.csv holds the numbers the dropdown offers. The Record page can add to
+# it; nothing else writes it.
+SIGNERS_CSV = 'signers.csv'
+SIGNER_DIGITS = 2
+
+# Rejected takes are moved here, never deleted. The layout mirrors OUTPUT_ROOT,
+# so garbage/hello/signer_02/left_angle/... is the take that used to live at
+# recordings/hello/signer_02/left_angle/... Move a folder back by hand to undo
+# a rejection.
+#
+# A relative path lands beside OUTPUT_ROOT, not beside this file, so pointing
+# OUTPUT_ROOT at a portable drive keeps rejections on that same drive -- where
+# they are a rename rather than a copy of the whole take.
+GARBAGE_ROOT = 'garbage'
 
 # Vocabulary/progress tracking.
 # vocabulary.csv is generated from the workbook and should be committed.

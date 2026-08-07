@@ -20,6 +20,10 @@ recordings/vocab_g1_id0276/*
 recordings/vocab_g1_id0276/*_angle/*
 !recordings/vocab_g1_id0276/*_angle/vocab_g1_id0276_*_take_*.mp4
 
+# Rejected takes. Review moves them here instead of deleting them, so this is
+# footage, not junk -- keep it out of Git but do not empty it without looking.
+garbage/
+
 # Browser preview transcodes
 .review_cache/
 

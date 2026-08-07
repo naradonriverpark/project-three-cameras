@@ -38,9 +38,10 @@ from typing import Any
 from record_three_webcams import (
     PROJECT_ROOT,
     configured_path,
-    read_progress_rows,
     sanitize_vocab,
     scan_library,
+    signer_folder,
+    signer_label,
 )
 
 import cv2
@@ -65,6 +66,7 @@ SEGMENT_FIELDS = [
     "slug",
     "vocab_id",
     "word",
+    "signer",
     "take",
     "rep",
     "status",
@@ -105,6 +107,8 @@ class Detection:
     baseline: dict[str, float]
     status: str
     name: str = ""
+    # None for takes recorded before signers existed.
+    signer: int | None = None
     warnings: list[str] = field(default_factory=list)
     segments: list[Segment] = field(default_factory=list)
     activity: list[float] | None = None
@@ -175,14 +179,22 @@ def output_name(target: dict[str, Any]) -> str:
     return "_".join(unique) or target["slug"]
 
 
-def take_json_path(name: str, take: int) -> Path:
-    return segment_root() / name / f"take_{take:0{config.TAKE_DIGITS}d}.segments.json"
+def signer_part(signer: int | None) -> str:
+    """Path fragment identifying the signer, empty for pre-signer recordings."""
+    return signer_folder(signer) if signer else ""
 
 
-def segment_output_path(name: str, folder: str, take: int, rep: int) -> Path:
+def take_json_path(name: str, signer: int | None, take: int) -> Path:
+    parts = [part for part in (name, signer_part(signer)) if part]
+    return segment_root().joinpath(*parts) / f"take_{take:0{config.TAKE_DIGITS}d}.segments.json"
+
+
+def segment_output_path(name: str, signer: int | None, folder: str, take: int, rep: int) -> Path:
     digits = config.TAKE_DIGITS
-    filename = f"{name}_{folder}_take_{take:0{digits}d}_rep_{rep:02d}{config.VIDEO_EXTENSION}"
-    return segment_root() / name / folder / filename
+    signer_name = f"{signer_part(signer)}_" if signer else ""
+    filename = f"{name}_{signer_name}{folder}_take_{take:0{digits}d}_rep_{rep:02d}{config.VIDEO_EXTENSION}"
+    parts = [part for part in (name, signer_part(signer), folder) if part]
+    return segment_root().joinpath(*parts) / filename
 
 
 def take_files(take: dict[str, Any]) -> dict[str, Path]:
@@ -197,36 +209,44 @@ def select_takes(args: argparse.Namespace) -> list[dict[str, Any]]:
         if not source.is_file():
             raise RuntimeError(f"No such video: {source}")
         slug = sanitize_vocab(args.slug[0]) if args.slug else sanitize_vocab(source.stem)
+        signer = int(args.signer[0]) if args.signer else None
         target = {
             "slug": slug or "test_clip",
             "word": args.slug[0] if args.slug else source.stem,
             "vocab_id": source.stem,
+            "signer": signer,
+            "signer_label": signer_label(signer),
             "take": args.take,
             "files": {source.parent.name: source},
         }
         target["name"] = output_name(target)
         return [target]
 
-    progress = read_progress_rows()
     wanted = {sanitize_vocab(slug) for slug in args.slug} if args.slug else None
+    signers = {int(value) for value in args.signer} if args.signer else None
 
     targets: list[dict[str, Any]] = []
     for item in scan_library(include_progress=False):
         slug = item["slug"]
         if wanted is not None and slug not in wanted:
             continue
-        if not item["takes"]:
-            continue
 
-        accepted = str(progress.get(slug, {}).get("accepted_take", "") or "")
+        # Every take under recordings/ is a valid take: the ones that were not
+        # wanted have already been moved to the garbage folder. So all of them
+        # are processed, and --signer is the only way to narrow that down.
         for take in item["takes"]:
-            if not args.all_takes:
-                if not accepted or str(take["take"]) != accepted:
-                    continue
+            if signers is not None and take["signer"] not in signers:
+                continue
+            if not take.get("complete", True):
+                print(f"  skipping {slug} {take['signer_label']} take {take['take']}: "
+                      f"only {take['angles']} of {take['expected_angles']} angles")
+                continue
             target = {
                 "slug": slug,
                 "word": item.get("word", slug),
                 "vocab_id": item.get("vocab_id", slug),
+                "signer": take["signer"],
+                "signer_label": take["signer_label"],
                 "take": int(take["take"]),
                 "files": take_files(take),
             }
@@ -556,6 +576,7 @@ def detect_take(target: dict[str, Any], args: argparse.Namespace) -> Detection:
     detection = Detection(
         slug=target["slug"],
         name=target["name"],
+        signer=target["signer"],
         take=target["take"],
         fps=round(best["fps"], 4),
         total_frames=total,
@@ -628,7 +649,7 @@ def cut_take(target: dict[str, Any], detection: Detection, args: argparse.Namesp
     jobs: list[tuple[Path, Path, Segment]] = []
     for folder, source in sorted(target["files"].items()):
         for segment in detection.segments:
-            destination = segment_output_path(target["name"], folder, detection.take, segment.rep)
+            destination = segment_output_path(target["name"], detection.signer, folder, detection.take, segment.rep)
             if destination.exists() and not args.force:
                 continue
             jobs.append((source, destination, segment))
@@ -661,7 +682,7 @@ def verify_take(detection: Detection, target: dict[str, Any]) -> list[str]:
     for segment in detection.segments:
         counts: dict[str, int | None] = {}
         for folder in target["files"]:
-            path = segment_output_path(target["name"], folder, detection.take, segment.rep)
+            path = segment_output_path(target["name"], detection.signer, folder, detection.take, segment.rep)
             counts[folder] = video_frame_count(path) if path.exists() else None
         present = {folder: value for folder, value in counts.items() if value is not None}
         if len(present) != len(counts):
@@ -799,7 +820,7 @@ def write_contact_sheet(target: dict[str, Any], detection: Detection, height: in
         rows.append(np.hstack(tiles))
 
     sheet = np.vstack(rows)
-    path = take_json_path(target["name"], detection.take).with_suffix(".png")
+    path = take_json_path(target["name"], detection.signer, detection.take).with_suffix(".png")
     path.parent.mkdir(parents=True, exist_ok=True)
     # cv2.imwrite cannot handle non-ASCII paths on Windows and only signals it
     # through its return value, so encode in memory and let pathlib write.
@@ -816,16 +837,21 @@ def write_segments_csv(rows: list[dict[str, Any]]) -> Path:
     A run limited to one --slug must not wipe every other word's entries.
     """
     path = segments_csv_path()
-    merged: dict[tuple[str, int, int], dict[str, Any]] = {}
+    # Keyed by signer too: take numbers restart per signer, so without it one
+    # person's take 001 would overwrite another's.
+    def key_of(row: dict[str, Any]) -> tuple[str, int, int, int]:
+        return (row["slug"], int(row.get("signer") or 0), int(row["take"]), int(row["rep"]))
+
+    merged: dict[tuple[str, int, int, int], dict[str, Any]] = {}
     if path.exists():
         with path.open(newline="", encoding="utf-8") as handle:
             for row in csv.DictReader(handle):
                 try:
-                    merged[(row["slug"], int(row["take"]), int(row["rep"]))] = row
+                    merged[key_of(row)] = row
                 except (KeyError, TypeError, ValueError):
                     continue
     for row in rows:
-        merged[(row["slug"], int(row["take"]), int(row["rep"]))] = row
+        merged[key_of(row)] = row
 
     with path.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=SEGMENT_FIELDS)
@@ -843,6 +869,7 @@ def csv_rows_for(target: dict[str, Any], detection: Detection) -> list[dict[str,
             "slug": detection.slug,
             "vocab_id": target["vocab_id"],
             "word": target["word"],
+            "signer": detection.signer or "",
             "take": detection.take,
             "rep": segment.rep,
             "status": detection.status,
@@ -854,7 +881,7 @@ def csv_rows_for(target: dict[str, Any], detection: Detection) -> list[dict[str,
         for angle in ("left", "middle", "right"):
             folder = folders.get(angle)
             path = (
-                segment_output_path(target["name"], folder, detection.take, segment.rep)
+                segment_output_path(target["name"], detection.signer, folder, detection.take, segment.rep)
                 if folder and folder in target["files"]
                 else None
             )
@@ -875,9 +902,10 @@ def build_parser() -> argparse.ArgumentParser:
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument("--slug", action="append", default=[], help="Limit to this vocab slug (repeatable).")
+    parser.add_argument("--signer", action="append", default=[], type=int,
+                        help="Limit to this signer ID (repeatable). Default: every signer.")
     parser.add_argument("--video", help="Detect on a single file instead of the recordings library.")
     parser.add_argument("--take", type=int, default=1, help="Take number to label --video output with.")
-    parser.add_argument("--all-takes", action="store_true", help="Process every take, not just the accepted one.")
     parser.add_argument("--detect-only", action="store_true", help="Write boundaries, cut nothing.")
     parser.add_argument("--from-json", action="store_true", help="Cut using existing (possibly hand-edited) JSON.")
     parser.add_argument("--dry-run", action="store_true", help="Show what would be cut.")
@@ -919,7 +947,8 @@ def main() -> int:
 
     if not targets:
         print("No takes matched. Nothing to do.")
-        print("Hint: only accepted takes are processed; pass --all-takes to include the rest.")
+        print("Hint: every take under the recordings folder is processed; rejected takes")
+        print("live in the garbage folder and are deliberately skipped.")
         return 0
 
     print(f"{len(targets)} take(s) selected.\n")
@@ -928,13 +957,17 @@ def main() -> int:
     manual = 0
 
     for target in targets:
-        label = f"{target['name']} take {target['take']:0{config.TAKE_DIGITS}d}"
-        json_path = take_json_path(target["name"], target["take"])
+        label = f"{target['name']} {target['signer_label']} take {target['take']:0{config.TAKE_DIGITS}d}"
+        json_path = take_json_path(target["name"], target["signer"], target["take"])
         try:
             if args.from_json:
                 if not json_path.exists():
                     raise RuntimeError(f"no boundaries file at {json_path}")
                 detection = Detection.from_json(json.loads(json_path.read_text(encoding="utf-8")))
+                # A boundaries file written before signers existed carries none,
+                # and the clip paths are derived from the detection, not the
+                # target -- so take the signer from the take being processed.
+                detection.signer = target["signer"]
             else:
                 detection = detect_take(target, args)
                 json_path.parent.mkdir(parents=True, exist_ok=True)
