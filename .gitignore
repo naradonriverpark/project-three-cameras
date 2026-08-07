@@ -1,0 +1,33 @@
+# Python
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Recordings: ignore everything except the vocab_g1_id0276 example set
+recordings/*
+!recordings/vocab_g1_id0276/
+
+# Browser preview transcodes
+.review_cache/
+
+# Local tooling settings
+.claude/settings.local.json*
+.claude/**/*.tmp.*
+
+# Editor / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+
+# Logs and temp
+*.log
+*.tmp
+~$*

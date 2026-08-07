@@ -1,0 +1,2282 @@
+#!/usr/bin/env python3
+"""
+Local browser app for recording and reviewing three webcam angles.
+
+Run:
+  python record_three_webcams.py
+"""
+
+from __future__ import annotations
+
+import html
+import json
+import os
+import csv
+import re
+import signal
+import platform
+import subprocess
+import struct
+import sys
+import threading
+import time
+import webbrowser
+from dataclasses import dataclass, field
+from datetime import datetime
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from posixpath import normpath
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, quote, unquote, urlparse
+from zipfile import ZipFile
+from xml.etree import ElementTree as ET
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
+
+def use_project_venv() -> None:
+    venv_dir = Path(__file__).resolve().parent / ".venv"
+    venv_python = venv_dir / "bin" / "python"
+    if venv_python.exists() and Path(sys.prefix).resolve() != venv_dir.resolve():
+        os.execv(str(venv_python), [str(venv_python), *sys.argv])
+
+
+use_project_venv()
+
+import cv2
+import numpy as np
+
+import camera_config as config
+
+
+PROJECT_ROOT = Path(__file__).resolve().parent
+
+
+def backend_value(name: str) -> int:
+    if name == "v4l2":
+        return cv2.CAP_V4L2
+    if name == "dshow":
+        return cv2.CAP_DSHOW
+    if name == "avfoundation":
+        return cv2.CAP_AVFOUNDATION
+    return cv2.CAP_ANY
+
+
+def normalize_source(source: str) -> int | str:
+    if source.isdigit():
+        return int(source)
+    source_path = Path(source)
+    if source_path.exists():
+        try:
+            resolved = source_path.resolve()
+            match = re.fullmatch(r"/dev/video(\d+)", str(resolved))
+            if match:
+                return int(match.group(1))
+        except OSError:
+            pass
+    match = re.fullmatch(r"/dev/video(\d+)", source)
+    if match:
+        return int(match.group(1))
+    return source
+
+
+def fourcc_value(value: str | None) -> int | None:
+    if value is None or str(value).strip().lower() in {"", "none", "default"}:
+        return None
+    return cv2.VideoWriter_fourcc(*str(value)[:4].ljust(4))
+
+
+def decode_fourcc(value: float) -> str:
+    code = int(value)
+    chars = [chr((code >> 8 * i) & 0xFF) for i in range(4)]
+    return "".join(chars).strip()
+
+
+def fit_frame(frame: np.ndarray, width: int) -> np.ndarray:
+    if not width:
+        return frame
+    height, original_width = frame.shape[:2]
+    preview_height = max(1, int(height * (width / original_width)))
+    return cv2.resize(frame, (width, preview_height), interpolation=cv2.INTER_AREA)
+
+
+def sanitize_vocab(value: str) -> str:
+    cleaned = value.strip().lower()
+    cleaned = re.sub(r"\s+", "_", cleaned)
+    cleaned = re.sub(r"[^a-z0-9_-]", "", cleaned)
+    cleaned = re.sub(r"_+", "_", cleaned).strip("_-")
+    return cleaned
+
+
+def output_root() -> Path:
+    root = Path(str(config.OUTPUT_ROOT)).expanduser()
+    if not root.is_absolute():
+        root = PROJECT_ROOT / root
+    return root.resolve()
+
+
+def review_cache_root() -> Path:
+    return (PROJECT_ROOT / ".review_cache").resolve()
+
+
+def configured_path(value: str) -> Path:
+    path = Path(str(value)).expanduser()
+    if not path.is_absolute():
+        path = PROJECT_ROOT / path
+    return path.resolve()
+
+
+def vocab_workbook_path() -> Path:
+    return configured_path(getattr(config, "VOCAB_WORKBOOK", "run-check_วิดีโอ500คำ_ชุดละ10คำ.xlsx"))
+
+
+def vocab_csv_path() -> Path:
+    return configured_path(getattr(config, "VOCAB_CSV", "vocabulary.csv"))
+
+
+def progress_csv_path() -> Path:
+    return configured_path(getattr(config, "PROGRESS_CSV", "recording_progress.csv"))
+
+
+def worksheet_target_path(target: str) -> str:
+    if target.startswith("/"):
+        return target.lstrip("/")
+    return normpath("xl/" + target)
+
+
+def cell_value(cell: ET.Element, shared_strings: list[str]) -> str:
+    ns = {"a": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+    cell_type = cell.attrib.get("t")
+    if cell_type == "inlineStr":
+        return "".join(text.text or "" for text in cell.findall(".//a:t", ns)).strip()
+    value = cell.find("a:v", ns)
+    if value is None:
+        return ""
+    raw = value.text or ""
+    if cell_type == "s":
+        return shared_strings[int(raw)].strip()
+    return raw.strip()
+
+
+def column_name(cell_ref: str) -> str:
+    return re.sub(r"\d+", "", cell_ref)
+
+
+def load_shared_strings(zip_file: ZipFile) -> list[str]:
+    if "xl/sharedStrings.xml" not in zip_file.namelist():
+        return []
+    ns = {"a": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+    root = ET.fromstring(zip_file.read("xl/sharedStrings.xml"))
+    strings = []
+    for item in root.findall("a:si", ns):
+        strings.append("".join(text.text or "" for text in item.findall(".//a:t", ns)))
+    return strings
+
+
+def parse_vocabulary_workbook() -> list[dict[str, str]]:
+    workbook = vocab_workbook_path()
+    if not workbook.exists():
+        return []
+
+    main_ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    rel_ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    pkg_rel_ns = "http://schemas.openxmlformats.org/package/2006/relationships"
+    ns = {"a": main_ns}
+    rows: list[dict[str, str]] = []
+
+    with ZipFile(workbook) as zip_file:
+        shared_strings = load_shared_strings(zip_file)
+        workbook_xml = ET.fromstring(zip_file.read("xl/workbook.xml"))
+        rels_xml = ET.fromstring(zip_file.read("xl/_rels/workbook.xml.rels"))
+        rels = {rel.attrib["Id"]: rel.attrib["Target"] for rel in rels_xml.findall(f"{{{pkg_rel_ns}}}Relationship")}
+
+        sheet_path = ""
+        for sheet in workbook_xml.findall("a:sheets/a:sheet", ns):
+            name = sheet.attrib.get("name", "")
+            if "เช็ครายคำ" in name:
+                rel_id = sheet.attrib[f"{{{rel_ns}}}id"]
+                sheet_path = worksheet_target_path(rels[rel_id])
+                break
+        if not sheet_path:
+            return []
+
+        sheet_xml = ET.fromstring(zip_file.read(sheet_path))
+        for row in sheet_xml.findall("a:sheetData/a:row", ns):
+            row_index = int(row.attrib.get("r", "0"))
+            if row_index < 3:
+                continue
+            values: dict[str, str] = {}
+            for cell in row.findall("a:c", ns):
+                values[column_name(cell.attrib.get("r", ""))] = cell_value(cell, shared_strings)
+            vocab_id = values.get("C", "")
+            word = values.get("D", "")
+            sequence = values.get("B", "")
+            if not vocab_id or not word:
+                continue
+            rows.append(
+                {
+                    "set_no": values.get("A", ""),
+                    "sequence": sequence,
+                    "vocab_id": vocab_id,
+                    "word": word,
+                    "kind": values.get("E", ""),
+                    "category": values.get("F", ""),
+                    "mandatory": "yes" if int(float(sequence or 0)) <= 453 else "no",
+                    "slug": sanitize_vocab(vocab_id),
+                }
+            )
+    return rows
+
+
+def write_vocabulary_csv(rows: list[dict[str, str]]) -> None:
+    path = vocab_csv_path()
+    fieldnames = ["set_no", "sequence", "vocab_id", "word", "kind", "category", "mandatory", "slug"]
+    with path.open("w", newline="", encoding="utf-8") as file:
+        writer = csv.DictWriter(file, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def ensure_vocabulary_csv() -> None:
+    workbook = vocab_workbook_path()
+    csv_path = vocab_csv_path()
+    if workbook.exists() and (not csv_path.exists() or workbook.stat().st_mtime > csv_path.stat().st_mtime):
+        rows = parse_vocabulary_workbook()
+        if rows:
+            write_vocabulary_csv(rows)
+
+
+def load_vocabulary() -> list[dict[str, str]]:
+    ensure_vocabulary_csv()
+    path = vocab_csv_path()
+    if not path.exists():
+        return []
+    with path.open(newline="", encoding="utf-8") as file:
+        return list(csv.DictReader(file))
+
+
+def vocabulary_by_slug() -> dict[str, dict[str, str]]:
+    return {row["slug"]: row for row in load_vocabulary()}
+
+
+PROGRESS_FIELDS = [
+    "vocab_id",
+    "slug",
+    "word",
+    "set_no",
+    "sequence",
+    "mandatory",
+    "recorded_takes",
+    "accepted_take",
+    "rejected_takes",
+    "status",
+    "reviewed_at",
+    "reviewer",
+    "notes",
+]
+
+
+def read_progress_rows() -> dict[str, dict[str, str]]:
+    path = progress_csv_path()
+    if not path.exists():
+        return {}
+    with path.open(newline="", encoding="utf-8") as file:
+        return {row["slug"]: row for row in csv.DictReader(file)}
+
+
+def write_progress_rows(rows: dict[str, dict[str, str]]) -> None:
+    path = progress_csv_path()
+    with path.open("w", newline="", encoding="utf-8") as file:
+        writer = csv.DictWriter(file, fieldnames=PROGRESS_FIELDS)
+        writer.writeheader()
+        for row in sorted(rows.values(), key=lambda item: int(float(item.get("sequence") or 999999))):
+            writer.writerow({field: row.get(field, "") for field in PROGRESS_FIELDS})
+
+
+def sync_progress_csv() -> dict[str, dict[str, str]]:
+    vocab_rows = load_vocabulary()
+    progress = read_progress_rows()
+    library = scan_library(include_progress=False)
+    recorded_take_numbers = {
+        item["slug"]: {str(take["take"]) for take in item["takes"]}
+        for item in library
+    }
+
+    for vocab in vocab_rows:
+        slug = vocab["slug"]
+        row = progress.get(slug, {})
+        available_takes = recorded_take_numbers.get(slug, set())
+        accepted_take = row.get("accepted_take", "")
+        if accepted_take and accepted_take not in available_takes:
+            accepted_take = ""
+        rejected = [
+            item
+            for item in row.get("rejected_takes", "").split("|")
+            if item and item in available_takes
+        ]
+        rejected_takes = "|".join(sorted(set(rejected), key=int))
+        recorded_takes = str(len(available_takes))
+        rejected_count = len(rejected)
+        if accepted_take:
+            status = "done"
+        elif rejected_count and int(recorded_takes) <= rejected_count:
+            status = "needs_recording"
+        elif int(recorded_takes) > 0:
+            status = "needs_review"
+        else:
+            status = "not_recorded"
+        progress[slug] = {
+            **row,
+            "vocab_id": vocab["vocab_id"],
+            "slug": slug,
+            "word": vocab["word"],
+            "set_no": vocab["set_no"],
+            "sequence": vocab["sequence"],
+            "mandatory": vocab["mandatory"],
+            "recorded_takes": recorded_takes,
+            "accepted_take": accepted_take,
+            "rejected_takes": rejected_takes,
+            "status": status,
+        }
+
+    write_progress_rows(progress)
+    return progress
+
+
+def update_take_review(slug: str, take: int, accepted: bool, reviewer: str = "") -> dict[str, str]:
+    library = {item["slug"]: item for item in scan_library(include_progress=False)}
+    available_takes = {int(item["take"]) for item in library.get(slug, {}).get("takes", [])}
+    if take not in available_takes:
+        raise ValueError("That take does not exist for this word.")
+
+    progress = sync_progress_csv()
+    row = progress.get(slug)
+    if row is None:
+        raise ValueError("Unknown vocabulary item.")
+    rejected = [item for item in row.get("rejected_takes", "").split("|") if item]
+    take_text = str(take)
+    if accepted:
+        row["accepted_take"] = take_text
+        rejected = [item for item in rejected if item != take_text]
+        row["status"] = "done"
+    else:
+        row["accepted_take"] = "" if row.get("accepted_take") == take_text else row.get("accepted_take", "")
+        if take_text not in rejected:
+            rejected.append(take_text)
+        row["status"] = "needs_recording"
+    row["rejected_takes"] = "|".join(sorted(rejected, key=int))
+    row["reviewed_at"] = datetime.now().isoformat(timespec="seconds")
+    row["reviewer"] = reviewer
+    progress[slug] = row
+    write_progress_rows(progress)
+    return row
+
+
+def delete_take(slug: str, take: int) -> dict[str, Any]:
+    library = {item["slug"]: item for item in scan_library(include_progress=False)}
+    vocab = library.get(slug)
+    if not vocab:
+        raise ValueError("Unknown vocabulary item.")
+
+    selected_take = None
+    for item in vocab.get("takes", []):
+        if int(item["take"]) == take:
+            selected_take = item
+            break
+    if selected_take is None:
+        raise ValueError("That take does not exist for this word.")
+
+    deleted: list[str] = []
+    for file_info in selected_take["files"]:
+        source = Path(file_info["path"]).resolve()
+        root = output_root()
+        if root not in source.parents or not source.is_file():
+            continue
+
+        proxy = review_proxy_path(source)
+        source.unlink()
+        deleted.append(str(source))
+        if proxy.exists() and proxy.is_file():
+            proxy.unlink()
+
+        for directory in [source.parent, source.parent.parent]:
+            try:
+                directory.rmdir()
+            except OSError:
+                pass
+
+    progress = sync_progress_csv()
+    return {
+        "deleted": deleted,
+        "progress": progress.get(slug, {}),
+    }
+
+
+def ioctl_request(direction: int, request_type: str, number: int, size: int) -> int:
+    return (direction << 30) | (size << 16) | (ord(request_type) << 8) | number
+
+
+VIDIOC_ENUM_FMT = ioctl_request(3, "V", 2, 64)
+VIDIOC_ENUM_FRAMESIZES = ioctl_request(3, "V", 74, 44)
+VIDIOC_ENUM_FRAMEINTERVALS = ioctl_request(3, "V", 75, 52)
+V4L2_BUF_TYPE_VIDEO_CAPTURE = 1
+V4L2_FRMSIZE_TYPE_DISCRETE = 1
+V4L2_FRMIVAL_TYPE_DISCRETE = 1
+
+
+def fourcc_from_int(value: int) -> str:
+    return "".join(chr((value >> (8 * index)) & 0xFF) for index in range(4)).strip()
+
+
+def fourcc_to_int(value: str) -> int:
+    raw = value[:4].ljust(4).encode("latin1")
+    return raw[0] | (raw[1] << 8) | (raw[2] << 16) | (raw[3] << 24)
+
+
+def clean_device_name(value: str) -> str:
+    value = value.replace("usb-", "")
+    value = re.sub(r"-video-index\d+$", "", value)
+    value = re.sub(r"_[0-9A-F]{6,}$", "", value)
+    value = value.replace("_", " ")
+    value = re.sub(r"\s+", " ", value)
+    return value.strip()
+
+
+def device_name_from_sysfs(device: Path) -> str:
+    name_path = Path("/sys/class/video4linux") / device.name / "name"
+    try:
+        return name_path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return device.name
+
+
+def device_name_map() -> dict[str, str]:
+    names: dict[str, str] = {}
+    by_id = Path("/dev/v4l/by-id")
+    if by_id.exists():
+        for link in by_id.iterdir():
+            try:
+                target = str(link.resolve())
+            except OSError:
+                continue
+            if target not in names or "video-index0" in link.name:
+                names[target] = clean_device_name(link.name)
+    return names
+
+
+def stable_device_map() -> dict[str, str]:
+    stable: dict[str, str] = {}
+    by_id = Path("/dev/v4l/by-id")
+    if by_id.exists():
+        for link in by_id.iterdir():
+            try:
+                stable[str(link.resolve())] = str(link)
+            except OSError:
+                continue
+    return stable
+
+
+def device_stream_info(name: str, modes: list[dict[str, Any]]) -> dict[str, Any]:
+    if not modes:
+        return {
+            "kind": "No capture stream",
+            "recordable": False,
+            "warning": "No normal video modes reported. This is usually a metadata/dead node.",
+        }
+
+    lower_name = name.lower()
+    fourccs = {str(mode.get("fourcc", "")).strip().upper() for mode in modes}
+    descriptions = " ".join(str(mode.get("description", "")) for mode in modes).lower()
+    is_realsense = "realsense" in lower_name
+
+    if is_realsense and ("Z16" in fourccs or "depth" in descriptions):
+        return {
+            "kind": "RealSense depth",
+            "recordable": False,
+            "warning": "Depth stream, not normal color video.",
+        }
+    if is_realsense and ("YUYV" in fourccs or "MJPG" in fourccs):
+        return {
+            "kind": "RealSense color",
+            "recordable": True,
+            "warning": "",
+        }
+    if is_realsense and (fourccs & {"GREY", "Y8", "Y8I", "Y10", "Y12"}):
+        return {
+            "kind": "RealSense infrared/mono",
+            "recordable": False,
+            "warning": "Infrared/mono stream. It can look black-and-white, dotted, or speckled.",
+        }
+
+    return {
+        "kind": "Color camera",
+        "recordable": True,
+        "warning": "",
+    }
+
+
+def enumerate_modes(device: str) -> list[dict[str, Any]]:
+    if fcntl is None or platform.system() != "Linux":
+        return []
+    path = Path(device)
+    if not path.exists():
+        return []
+
+    modes: list[dict[str, Any]] = []
+    try:
+        fd = os.open(str(path), os.O_RDONLY | os.O_NONBLOCK)
+    except OSError:
+        return []
+
+    try:
+        fmt_index = 0
+        while True:
+            fmt_buffer = bytearray(struct.pack("=III32sII3I", fmt_index, V4L2_BUF_TYPE_VIDEO_CAPTURE, 0, b"", 0, 0, 0, 0, 0))
+            try:
+                fcntl.ioctl(fd, VIDIOC_ENUM_FMT, fmt_buffer, True)
+            except OSError:
+                break
+
+            unpacked_fmt = struct.unpack("=III32sII3I", fmt_buffer)
+            description = unpacked_fmt[3].split(b"\0", 1)[0].decode("utf-8", "replace")
+            pixel_format = unpacked_fmt[4]
+            fourcc = fourcc_from_int(pixel_format)
+
+            size_index = 0
+            while True:
+                size_buffer = bytearray(struct.pack("=III6I2I", size_index, pixel_format, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+                try:
+                    fcntl.ioctl(fd, VIDIOC_ENUM_FRAMESIZES, size_buffer, True)
+                except OSError:
+                    break
+
+                size_values = struct.unpack("=III6I2I", size_buffer)
+                size_type = size_values[2]
+                if size_type == V4L2_FRMSIZE_TYPE_DISCRETE:
+                    width = size_values[3]
+                    height = size_values[4]
+                    fps_values = enumerate_frame_rates(fd, pixel_format, width, height)
+                    modes.append(
+                        {
+                            "fourcc": fourcc,
+                            "description": description,
+                            "width": width,
+                            "height": height,
+                            "fps_values": fps_values,
+                        }
+                    )
+                size_index += 1
+            fmt_index += 1
+    finally:
+        os.close(fd)
+
+    modes.sort(key=lambda item: (item["width"] * item["height"], max(item["fps_values"] or [0])), reverse=True)
+    return modes
+
+
+def enumerate_frame_rates(fd: int, pixel_format: int, width: int, height: int) -> list[int]:
+    rates: list[int] = []
+    interval_index = 0
+    while True:
+        buffer = bytearray(struct.pack("=IIIII6I2I", interval_index, pixel_format, width, height, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+        try:
+            fcntl.ioctl(fd, VIDIOC_ENUM_FRAMEINTERVALS, buffer, True)
+        except OSError:
+            break
+        values = struct.unpack("=IIIII6I2I", buffer)
+        interval_type = values[4]
+        numerator = values[5]
+        denominator = values[6]
+        if interval_type == V4L2_FRMIVAL_TYPE_DISCRETE and numerator:
+            rates.append(round(denominator / numerator))
+        interval_index += 1
+    return sorted(set(rates), reverse=True)
+
+
+def list_camera_devices() -> list[dict[str, Any]]:
+    if platform.system() != "Linux":
+        return list_generic_camera_devices()
+
+    names = device_name_map()
+    stable_paths = stable_device_map()
+    devices = []
+    for device in sorted(Path("/dev").glob("video*"), key=lambda item: int(re.sub(r"\D", "", item.name) or 0)):
+        path = str(device)
+        modes = enumerate_modes(path)
+        name = names.get(path, device_name_from_sysfs(device))
+        stream = device_stream_info(name, modes)
+        devices.append(
+            {
+                "path": path,
+                "source": stable_paths.get(path, path),
+                "name": name,
+                "modes": modes,
+                "usable": bool(modes) and bool(stream["recordable"]),
+                "recordable": bool(stream["recordable"]),
+                "kind": stream["kind"],
+                "warning": stream["warning"],
+                "stable": path in stable_paths,
+            }
+        )
+    return devices
+
+
+def list_generic_camera_devices(limit: int = 10) -> list[dict[str, Any]]:
+    devices = []
+    for index in range(limit):
+        capture = cv2.VideoCapture(index, backend_value(config.CAMERA_BACKEND))
+        ok = capture.isOpened()
+        if ok:
+            width = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH))
+            height = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
+            fps = round(float(capture.get(cv2.CAP_PROP_FPS)), 2)
+            modes = [{"fourcc": "", "description": "Current/default", "width": width, "height": height, "fps_values": [int(fps) if fps else 30]}]
+        else:
+            modes = []
+        capture.release()
+        if ok:
+            devices.append(
+                {
+                    "path": str(index),
+                    "source": str(index),
+                    "name": f"Camera {index}",
+                    "modes": modes,
+                    "usable": True,
+                    "stable": False,
+                }
+            )
+    return devices
+
+
+def next_take_number(vocab: str) -> int:
+    pattern = re.compile(r"_take_(\d+)\.")
+    max_take = 0
+    vocab_root = output_root() / vocab
+    if not vocab_root.exists():
+        return 1
+
+    for path in vocab_root.rglob("*"):
+        if not path.is_file():
+            continue
+        match = pattern.search(path.name)
+        if match:
+            max_take = max(max_take, int(match.group(1)))
+    return max_take + 1
+
+
+def describe_capture(capture: cv2.VideoCapture) -> dict[str, Any]:
+    return {
+        "width": int(capture.get(cv2.CAP_PROP_FRAME_WIDTH)),
+        "height": int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT)),
+        "fps": round(float(capture.get(cv2.CAP_PROP_FPS)), 2),
+        "fourcc": decode_fourcc(capture.get(cv2.CAP_PROP_FOURCC)),
+    }
+
+
+def open_capture(camera: dict[str, Any]) -> cv2.VideoCapture:
+    capture = cv2.VideoCapture(normalize_source(str(camera["source"])), backend_value(config.CAMERA_BACKEND))
+    fourcc = fourcc_value(camera.get("fourcc"))
+    if fourcc is not None:
+        capture.set(cv2.CAP_PROP_FOURCC, fourcc)
+    if camera.get("width"):
+        capture.set(cv2.CAP_PROP_FRAME_WIDTH, int(camera["width"]))
+    if camera.get("height"):
+        capture.set(cv2.CAP_PROP_FRAME_HEIGHT, int(camera["height"]))
+    if camera.get("fps"):
+        capture.set(cv2.CAP_PROP_FPS, int(camera["fps"]))
+    return capture
+
+
+def numeric_or_none(value: Any) -> int | None:
+    text = str(value).strip()
+    if text.lower() in {"", "none", "default"}:
+        return None
+    return int(text) if text else None
+
+
+def string_or_none(value: Any) -> str | None:
+    text = str(value).strip()
+    return text if text else None
+
+
+def current_settings() -> dict[str, Any]:
+    return {
+        "backend": config.CAMERA_BACKEND,
+        "output_root": config.OUTPUT_ROOT,
+        "video_extension": config.VIDEO_EXTENSION,
+        "video_codec": config.VIDEO_CODEC,
+        "take_digits": config.TAKE_DIGITS,
+        "preview_jpeg_width": config.PREVIEW_JPEG_WIDTH,
+        "preview_jpeg_quality": config.PREVIEW_JPEG_QUALITY,
+        "preview_fps": config.PREVIEW_FPS,
+        "cameras": config.CAMERAS,
+        "devices": list_camera_devices(),
+        "vocabulary_count": len(load_vocabulary()),
+    }
+
+
+def apply_settings(payload: dict[str, Any]) -> None:
+    config.CAMERA_BACKEND = str(payload.get("backend", config.CAMERA_BACKEND)).strip() or "v4l2"
+    config.OUTPUT_ROOT = str(payload.get("output_root", config.OUTPUT_ROOT)).strip() or "recordings"
+    config.VIDEO_EXTENSION = str(payload.get("video_extension", config.VIDEO_EXTENSION)).strip() or ".mp4"
+    config.VIDEO_CODEC = str(payload.get("video_codec", config.VIDEO_CODEC)).strip() or "mp4v"
+    config.TAKE_DIGITS = int(payload.get("take_digits", config.TAKE_DIGITS) or 3)
+    config.PREVIEW_JPEG_WIDTH = numeric_or_none(payload.get("preview_jpeg_width", config.PREVIEW_JPEG_WIDTH))
+    config.PREVIEW_JPEG_QUALITY = int(payload.get("preview_jpeg_quality", config.PREVIEW_JPEG_QUALITY) or 85)
+    config.PREVIEW_FPS = int(payload.get("preview_fps", config.PREVIEW_FPS) or 15)
+
+    cameras = []
+    for index, camera in enumerate(payload.get("cameras", []), start=1):
+        cameras.append(
+            {
+                "label": str(camera.get("label") or f"camera_{index}").strip(),
+                "display_name": str(camera.get("display_name") or f"Camera {index}").strip(),
+                "source": str(camera.get("source") or index - 1).strip(),
+                "folder": str(camera.get("folder") or f"camera_{index}").strip(),
+                "width": numeric_or_none(camera.get("width", "")),
+                "height": numeric_or_none(camera.get("height", "")),
+                "fps": numeric_or_none(camera.get("fps", "")),
+                "fourcc": string_or_none(camera.get("fourcc", "")),
+            }
+        )
+    if len(cameras) != 3:
+        raise ValueError("Exactly three cameras are required.")
+    config.CAMERAS = cameras
+    write_config_file()
+
+
+def write_config_file() -> None:
+    config_path = PROJECT_ROOT / "camera_config.py"
+    camera_text = json.dumps(config.CAMERAS, indent=4)
+    camera_text = camera_text.replace("null", "None")
+    content = f'''"""
+Recording app settings.
+
+Edit this file when the camera nodes or default recording options change.
+The web app also has a Settings page that can save back into this file.
+"""
+
+# Local browser app address.
+SERVER_HOST = {config.SERVER_HOST!r}
+SERVER_PORT = {config.SERVER_PORT!r}
+
+# OpenCV backend. Linux usually uses "v4l2".
+# Other useful values are "auto", "dshow" for Windows, and "avfoundation" for macOS.
+CAMERA_BACKEND = {config.CAMERA_BACKEND!r}
+
+# Three physical camera streams.
+# Keep this order as left, middle, right so saved folders stay consistent.
+#
+# width/height/fps/fourcc are per-camera requests:
+# - use numbers like 1280, 720, 30, 60 when you want a specific mode
+# - use None when you want OpenCV/the camera to keep its default
+# - fourcc options commonly include "MJPG", "YUYV", or None
+CAMERAS = {camera_text}
+
+# Live preview settings. These affect browser preview only, not recorded video.
+# Use None to stream preview frames at the camera's original captured size.
+PREVIEW_JPEG_WIDTH = {config.PREVIEW_JPEG_WIDTH!r}
+PREVIEW_JPEG_QUALITY = {config.PREVIEW_JPEG_QUALITY!r}
+PREVIEW_FPS = {config.PREVIEW_FPS!r}
+
+# Recording output settings.
+# OUTPUT_ROOT can be a relative folder like "recordings" or an absolute path
+# on a portable drive, for example "E:/sign-recordings" on Windows or
+# "/media/naradon/DRIVE/sign-recordings" on Linux.
+#
+# Files are saved like:
+# recordings/hello/left_angle/hello_left_angle_take_001.mp4
+OUTPUT_ROOT = {config.OUTPUT_ROOT!r}
+VIDEO_EXTENSION = {config.VIDEO_EXTENSION!r}
+VIDEO_CODEC = {config.VIDEO_CODEC!r}
+TAKE_DIGITS = {config.TAKE_DIGITS!r}
+
+# Vocabulary/progress tracking.
+# vocabulary.csv is generated from the workbook and should be committed.
+# recording_progress.csv is also safe to commit; recordings/ stays ignored.
+VOCAB_WORKBOOK = {getattr(config, "VOCAB_WORKBOOK", "run-check_วิดีโอ500คำ_ชุดละ10คำ.xlsx")!r}
+VOCAB_CSV = {getattr(config, "VOCAB_CSV", "vocabulary.csv")!r}
+PROGRESS_CSV = {getattr(config, "PROGRESS_CSV", "recording_progress.csv")!r}
+'''
+    config_path.write_text(content, encoding="utf-8")
+
+
+def placeholder_jpeg(message: str) -> bytes:
+    frame = np.zeros((360, 640, 3), dtype=np.uint8)
+    cv2.putText(frame, message[:42], (24, 185), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (245, 245, 245), 2, cv2.LINE_AA)
+    ok, encoded = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+    return encoded.tobytes() if ok else b""
+
+
+@dataclass
+class CameraWorker:
+    camera: dict[str, Any]
+    capture: cv2.VideoCapture
+    actual: dict[str, Any]
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    stop_event: threading.Event = field(default_factory=threading.Event)
+    frame: np.ndarray | None = None
+    writer: cv2.VideoWriter | None = None
+    output_path: Path | None = None
+    frames_written: int = 0
+    writer_fps: float = 0.0
+    writer_started_at: float = 0.0
+    record_stop_event: threading.Event | None = None
+    record_thread: threading.Thread | None = None
+    observed_fps: float = 0.0
+    _fps_frames: int = 0
+    _fps_at: float = field(default_factory=time.time)
+    thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        self.thread = threading.Thread(target=self._read_loop, name=f"camera-{self.camera['label']}", daemon=True)
+        self.thread.start()
+
+    def _read_loop(self) -> None:
+        while not self.stop_event.is_set():
+            ok, frame = self.capture.read()
+            if not ok or frame is None:
+                time.sleep(0.02)
+                continue
+            with self.lock:
+                self.frame = frame
+                self._fps_frames += 1
+                now = time.time()
+                elapsed = now - self._fps_at
+                if elapsed >= 1.0:
+                    self.observed_fps = self._fps_frames / elapsed
+                    self._fps_frames = 0
+                    self._fps_at = now
+            time.sleep(0.001)
+
+    def latest_frame(self) -> np.ndarray | None:
+        with self.lock:
+            return None if self.frame is None else self.frame.copy()
+
+    def start_recording(self, path: Path, started_at: float) -> None:
+        with self.lock:
+            if self.writer is not None:
+                raise RuntimeError(f"{self.camera['display_name']} is already recording.")
+            width = int(self.capture.get(cv2.CAP_PROP_FRAME_WIDTH))
+            height = int(self.capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
+            fps = float(self.capture.get(cv2.CAP_PROP_FPS))
+            if fps <= 1:
+                fps = float(self.camera.get("fps") or 30)
+            writer = cv2.VideoWriter(
+                str(path),
+                cv2.VideoWriter_fourcc(*config.VIDEO_CODEC[:4].ljust(4)),
+                fps,
+                (width, height),
+            )
+            if not writer.isOpened():
+                writer.release()
+                raise RuntimeError(f"Could not create video file: {path}")
+            self.writer = writer
+            self.output_path = path
+            self.frames_written = 0
+            self.writer_fps = fps
+            self.writer_started_at = started_at
+            self.record_stop_event = threading.Event()
+            self.record_thread = threading.Thread(
+                target=self._record_loop,
+                args=(self.record_stop_event,),
+                name=f"record-{self.camera['label']}",
+                daemon=True,
+            )
+            self.record_thread.start()
+
+    def _record_loop(self, stop_event: threading.Event) -> None:
+        while not stop_event.is_set():
+            with self.lock:
+                fps = self.writer_fps
+                started_at = self.writer_started_at
+                frames_written = self.frames_written
+
+            now = time.time()
+            if fps <= 0 or started_at <= 0:
+                time.sleep(0.01)
+                continue
+
+            expected_frames = max(1, int((now - started_at) * fps))
+            self._write_to_frame_count(expected_frames)
+
+            next_due = started_at + ((frames_written + 1) / fps)
+            time.sleep(max(0.001, min(0.02, next_due - time.time())))
+
+    def _write_to_frame_count(self, expected_frames: int) -> None:
+        with self.lock:
+            if self.writer is None or self.frame is None:
+                return
+            while self.frames_written < expected_frames:
+                self.writer.write(self.frame)
+                self.frames_written += 1
+
+    def stop_recording(self, stopped_at: float | None = None) -> dict[str, Any] | None:
+        with self.lock:
+            if self.writer is None:
+                return None
+            stop_event = self.record_stop_event
+            record_thread = self.record_thread
+            fps = self.writer_fps
+            started_at = self.writer_started_at
+
+        if stop_event is not None:
+            stop_event.set()
+        if record_thread is not None:
+            record_thread.join(timeout=1.5)
+
+        if stopped_at is not None and fps > 0 and started_at > 0:
+            expected_frames = max(1, int(round((stopped_at - started_at) * fps)))
+            self._write_to_frame_count(expected_frames)
+
+        with self.lock:
+            if self.writer is None:
+                return None
+            writer = self.writer
+            path = self.output_path
+            frames = self.frames_written
+            self.writer = None
+            self.output_path = None
+            self.frames_written = 0
+            self.writer_fps = 0.0
+            self.writer_started_at = 0.0
+            self.record_stop_event = None
+            self.record_thread = None
+        writer.release()
+        return {"path": str(path), "frames": frames}
+
+    def close(self) -> None:
+        self.stop_event.set()
+        if self.thread is not None:
+            self.thread.join(timeout=1.5)
+        self.stop_recording()
+        self.capture.release()
+
+
+class RecorderState:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.workers: list[CameraWorker] = []
+        self.errors: list[str] = []
+        self.recording = False
+        self.reopening = False
+        self.vocab = ""
+        self.take = 0
+        self.started_at = 0.0
+        self.reopen_lock = threading.Lock()
+
+    def begin_reopen(self) -> None:
+        with self.lock:
+            if self.recording:
+                raise RuntimeError("Stop recording before changing camera settings.")
+            if self.reopening:
+                raise RuntimeError("Camera settings are already being applied.")
+            self.reopening = True
+            self.errors = ["Reopening cameras..."]
+
+    def reopen_cameras(self, already_marked: bool = False) -> None:
+        if not already_marked:
+            self.begin_reopen()
+        with self.reopen_lock:
+            errors = []
+            workers = []
+            try:
+                self.close_cameras()
+                for camera in config.CAMERAS:
+                    try:
+                        capture = open_capture(camera)
+                        if not capture.isOpened():
+                            raise RuntimeError("could not open")
+                        ok, frame = capture.read()
+                        if not ok or frame is None:
+                            capture.release()
+                            raise RuntimeError("opened but returned no frames")
+                        worker = CameraWorker(camera=camera, capture=capture, actual=describe_capture(capture), frame=frame)
+                        workers.append(worker)
+                        actual = worker.actual
+                        print(
+                            f"Opened {camera['display_name']} at {camera['source']}: "
+                            f"{actual['width']}x{actual['height']} @ {actual['fps']}fps {actual['fourcc']}",
+                            flush=True,
+                        )
+                    except Exception as exc:
+                        errors.append(f"{camera['display_name']} ({camera['source']}): {exc}")
+                for worker in workers:
+                    worker.start()
+                with self.lock:
+                    self.workers = workers
+                    self.errors = errors
+            finally:
+                with self.lock:
+                    self.reopening = False
+
+    def reopen_cameras_background(self) -> None:
+        self.begin_reopen()
+        thread = threading.Thread(
+            target=self.reopen_cameras,
+            kwargs={"already_marked": True},
+            name="camera-reopen",
+            daemon=True,
+        )
+        thread.start()
+
+    def close_cameras(self) -> None:
+        with self.lock:
+            workers = self.workers
+            self.workers = []
+        for worker in workers:
+            worker.close()
+
+    def worker_by_label(self, label: str) -> CameraWorker | None:
+        with self.lock:
+            for worker in self.workers:
+                if worker.camera["label"] == label:
+                    return worker
+        return None
+
+    def start_recording(self, raw_vocab: str) -> dict[str, Any]:
+        vocab_map = vocabulary_by_slug()
+        slug = sanitize_vocab(raw_vocab)
+        vocab_row = vocab_map.get(slug)
+        if not vocab_row:
+            raise ValueError("Choose a vocabulary word first.")
+        with self.lock:
+            if self.recording:
+                raise RuntimeError("Already recording.")
+            if self.reopening:
+                raise RuntimeError("Wait until the cameras finish reopening.")
+            workers = list(self.workers)
+        if len(workers) != 3:
+            raise RuntimeError("All three cameras must be open before recording.")
+
+        take = next_take_number(slug)
+        created_paths = []
+        started_at = time.time()
+        try:
+            for worker in workers:
+                folder = output_root() / slug / worker.camera["folder"]
+                folder.mkdir(parents=True, exist_ok=True)
+                filename = (
+                    f"{slug}_{worker.camera['folder']}_take_{take:0{config.TAKE_DIGITS}d}"
+                    f"{config.VIDEO_EXTENSION}"
+                )
+                path = folder / filename
+                worker.start_recording(path, started_at)
+                created_paths.append(path)
+        except Exception:
+            for worker in workers:
+                worker.stop_recording()
+            raise
+
+        with self.lock:
+            self.recording = True
+            self.vocab = slug
+            self.take = take
+            self.started_at = started_at
+        sync_progress_csv()
+        return {
+            "vocab": slug,
+            "word": vocab_row["word"],
+            "vocab_id": vocab_row["vocab_id"],
+            "take": take,
+            "files": [str(path) for path in created_paths],
+        }
+
+    def stop_recording(self) -> dict[str, Any]:
+        with self.lock:
+            if not self.recording:
+                raise RuntimeError("Not recording.")
+            stopped_at = time.time()
+            self.recording = False
+            duration = stopped_at - self.started_at
+            self.started_at = 0.0
+            workers = list(self.workers)
+
+        files = []
+        for worker in workers:
+            result = worker.stop_recording(stopped_at)
+            if result is not None:
+                files.append(result)
+        sync_progress_csv()
+        return {"files": files, "duration": duration}
+
+    def status(self) -> dict[str, Any]:
+        with self.lock:
+            duration = time.time() - self.started_at if self.recording else 0.0
+            workers = list(self.workers)
+            errors = list(self.errors)
+            return {
+                "recording": self.recording,
+                "reopening": self.reopening,
+                "vocab": self.vocab,
+                "take": self.take,
+                "duration": duration,
+                "errors": errors,
+                "cameras": [
+                    {
+                        "label": worker.camera["label"],
+                        "display_name": worker.camera["display_name"],
+                        "source": worker.camera["source"],
+                        "actual": {**worker.actual, "observed_fps": round(worker.observed_fps, 1)},
+                    }
+                    for worker in workers
+                ],
+            }
+
+    def close(self) -> None:
+        if self.recording:
+            self.stop_recording()
+        self.close_cameras()
+
+
+STATE = RecorderState()
+
+
+APP_HTML = r"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Three Webcam Recorder</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --bg: #f6f7f4;
+      --panel: #ffffff;
+      --panel-2: #eef1ec;
+      --text: #202522;
+      --muted: #66736b;
+      --accent: #256d4f;
+      --accent-soft: #e6f1ea;
+      --danger: #b42334;
+      --line: #d7ddd6;
+      --blue: #dce8ff;
+      --ok: #2e7d4f;
+      --warn: #946200;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--text); font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+    header { position: sticky; top: 0; z-index: 3; display: flex; gap: 8px; align-items: center; padding: 10px 12px; background: rgba(255, 255, 255, 0.96); border-bottom: 1px solid var(--line); box-shadow: 0 1px 8px rgba(32, 37, 34, .06); }
+    nav { display: flex; gap: 8px; }
+    main { max-width: 1880px; margin: 0 auto; padding: 12px; }
+    button, input, select { height: 40px; border: 1px solid var(--line); border-radius: 6px; font: inherit; }
+    input, select { min-width: 0; padding: 0 10px; color: var(--text); background: #fff; }
+    button { padding: 0 14px; color: var(--text); background: var(--panel-2); font-weight: 700; cursor: pointer; }
+    button:disabled { opacity: .45; cursor: not-allowed; }
+    button.danger { color: #fff; background: var(--danger); border-color: #c94b5b; }
+    button.success { color: #fff; background: var(--ok); border-color: #246c43; }
+    .tab.active { color: #fff; background: var(--accent); border-color: var(--accent); }
+    #recordBtn { color: #fff; background: var(--danger); border-color: #c94b5b; }
+    #stopBtn { color: #17324d; background: var(--blue); border-color: #bdd2f8; }
+    .app-title { margin-left: auto; color: var(--muted); font-size: 14px; text-align: right; }
+    .toolbar { display: grid; grid-template-columns: minmax(260px, 1fr) minmax(140px, 220px) auto auto; gap: 10px; margin-bottom: 12px; }
+    .record-status { display: grid; grid-template-columns: minmax(180px, 1fr) auto auto; gap: 12px; align-items: center; margin-bottom: 12px; }
+    .record-status strong { font-size: 18px; }
+    .timer { font-variant-numeric: tabular-nums; font-size: 24px; font-weight: 800; color: var(--danger); }
+    .grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; align-items: start; }
+    .camera, .panel { overflow: hidden; border: 1px solid var(--line); border-radius: 8px; background: #fff; }
+    .panel { padding: 12px; background: var(--panel); }
+    .camera-title { display: grid; gap: 3px; padding: 8px 10px; color: var(--muted); background: var(--panel); font-size: 13px; }
+    .camera-title strong { color: var(--text); font-size: 15px; }
+    .camera img, video { display: block; width: 100%; background: #000; }
+    .recording-dot { display: inline-block; width: 10px; height: 10px; margin-right: 8px; border-radius: 999px; background: var(--danger); visibility: hidden; }
+    body.recording .recording-dot { visibility: visible; }
+    .settings-grid { display: grid; grid-template-columns: repeat(4, minmax(120px, 1fr)); gap: 10px; align-items: end; }
+    .settings-grid label { display: grid; gap: 4px; color: var(--muted); font-size: 12px; }
+    .settings-grid input, .settings-grid select { width: 100%; }
+    .camera-settings { margin-top: 12px; padding: 12px; border: 1px solid var(--line); border-radius: 8px; background: #fbfcfa; }
+    .camera-settings h3 { margin: 0 0 10px; font-size: 16px; }
+    .mode-summary { color: var(--muted); font-size: 13px; line-height: 1.35; }
+    .device-list { display: grid; gap: 8px; margin: 12px 0; }
+    .device-row { display: grid; grid-template-columns: minmax(180px, 1fr) auto; gap: 10px; padding: 10px; border: 1px solid var(--line); border-radius: 8px; background: #fbfcfa; }
+    .device-row.blocked { border-color: #edd1d5; background: #fff7f8; }
+    .device-row code { color: var(--accent); }
+    .review-layout { display: grid; grid-template-columns: 320px minmax(0, 1fr); gap: 14px; align-items: start; }
+    .review-sidebar { position: sticky; top: 66px; }
+    .review-main { display: grid; gap: 12px; min-width: 0; }
+    .review-header { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 12px; align-items: center; padding: 12px; border: 1px solid var(--line); border-radius: 8px; background: #fff; }
+    .review-title { font-size: 26px; font-weight: 850; line-height: 1.1; }
+    .review-meta { margin-top: 4px; color: var(--muted); font-size: 14px; }
+    .filter-bar { display: grid; gap: 8px; margin-bottom: 10px; }
+    .filter-buttons { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+    .filter-buttons button { min-width: 0; padding: 0 8px; font-size: 13px; }
+    .filter-buttons button.active { color: #fff; background: var(--accent); border-color: var(--accent); }
+    .word-list { display: grid; gap: 6px; max-height: calc(100vh - 125px); overflow: auto; }
+    .word-list button { width: 100%; text-align: left; font-weight: 650; background: #fff; }
+    .word-list button.active { color: #fff; background: var(--accent); border-color: var(--accent); }
+    .review-controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 10px; border: 1px solid var(--line); border-radius: 8px; background: #fff; }
+    .review-controls select { width: min(220px, 100%); }
+    .review-controls .spacer { flex: 1 1 auto; min-width: 12px; }
+    .videos { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+    .video-title { padding: 8px 10px; color: var(--muted); background: var(--panel); font-size: 14px; border: 1px solid var(--line); border-bottom: 0; border-radius: 8px 8px 0 0; }
+    .review-empty { display: grid; grid-column: 1 / -1; min-height: 360px; place-items: center; padding: 24px; border: 1px dashed var(--line); border-radius: 8px; color: var(--muted); background: #fff; text-align: center; }
+    .file-list { display: grid; gap: 8px; }
+    .status-pill { display: inline-flex; align-items: center; height: 24px; padding: 0 8px; border-radius: 999px; border: 1px solid var(--line); font-size: 12px; color: var(--muted); background: #fff; }
+    .status-pill.done { color: var(--ok); background: #eaf5ee; border-color: #b9dcc7; }
+    .status-pill.needs_review, .status-pill.needs_recording { color: var(--warn); background: #fff5d6; border-color: #f0d787; }
+    .hint, .errors { color: var(--muted); font-size: 14px; }
+    .errors { color: var(--danger); margin-bottom: 12px; }
+    .hidden { display: none; }
+    @media (max-width: 860px) {
+      header, .toolbar, .review-controls { grid-template-columns: 1fr 1fr; flex-wrap: wrap; }
+      .app-title { width: 100%; margin-left: 0; text-align: left; }
+      .review-sidebar { position: static; }
+      .grid, .settings-grid, .device-row, .review-layout, .videos { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <nav>
+      <button class="tab active" data-page="record">Record</button>
+      <button class="tab" data-page="review">Review</button>
+      <button class="tab" data-page="settings">Settings</button>
+    </nav>
+    <div class="app-title">Three Webcam Recorder</div>
+  </header>
+
+  <main>
+    <section id="recordPage">
+      <div id="errors" class="errors hidden"></div>
+      <div id="progressSummary" class="panel hint" style="margin-bottom:12px;"></div>
+      <div class="toolbar">
+        <select id="wordSelect"></select>
+        <span id="selectedWordStatus" class="status-pill">not_recorded</span>
+        <button id="recordBtn">Record</button>
+        <button id="stopBtn" disabled>Stop</button>
+      </div>
+      <div id="recordStatus" class="panel record-status">
+        <div><span class="recording-dot"></span><strong id="recordStatusText">Ready</strong><div id="recordStatusDetail" class="hint">Choose a word and press Record.</div></div>
+        <div class="timer" id="recordTimer">00:00.0</div>
+        <span id="recordTakePill" class="status-pill">take -</span>
+      </div>
+      <div id="cameras" class="grid"></div>
+    </section>
+
+    <section id="reviewPage" class="hidden">
+      <div class="review-layout">
+        <aside class="panel review-sidebar">
+          <div class="filter-bar">
+            <input id="reviewSearch" list="wordSuggestions" autocomplete="off" placeholder="Search word or VOCAB ID">
+            <datalist id="wordSuggestions"></datalist>
+            <div class="filter-buttons">
+              <button data-filter="all" class="active">All</button>
+              <button data-filter="not_recorded">Not Recorded</button>
+              <button data-filter="needs_review">Needs Review</button>
+              <button data-filter="needs_recording">Retake Needed</button>
+              <button data-filter="done">Done</button>
+              <button data-filter="recorded">Has Takes</button>
+            </div>
+            <button id="refreshLibraryBtn">Refresh Words</button>
+          </div>
+          <div id="wordList" class="word-list"></div>
+        </aside>
+        <div class="review-main">
+          <div class="review-header">
+            <div>
+              <div id="reviewWordTitle" class="review-title">Choose a word</div>
+              <div id="reviewWordMeta" class="review-meta"></div>
+            </div>
+            <span id="reviewWordStatus" class="status-pill">not recorded</span>
+          </div>
+          <div id="reviewControls" class="review-controls hidden">
+            <select id="takeSelect"></select>
+            <button id="playAllBtn">Play All</button>
+            <button id="restartAllBtn">Restart</button>
+            <span class="spacer"></span>
+            <button id="acceptTakeBtn" class="success">Accept</button>
+            <button id="rejectTakeBtn">Reject</button>
+            <button id="deleteTakeBtn" class="danger">Delete Take</button>
+          </div>
+          <div id="reviewStatus" class="hint"></div>
+          <div id="reviewVideos" class="videos"></div>
+        </div>
+      </div>
+    </section>
+
+    <section id="settingsPage" class="hidden">
+      <div class="panel">
+        <div class="settings-grid">
+          <label>Backend <select id="backend"><option>v4l2</option><option>auto</option><option>dshow</option><option>avfoundation</option></select></label>
+          <label>Output Folder <input id="outputRoot"></label>
+          <label>Video Ext <input id="videoExtension"></label>
+          <label>Video Codec <input id="videoCodec"></label>
+          <label>Preview Width <input id="previewWidth" type="number" placeholder="original"></label>
+          <label>Preview FPS <input id="previewFps" type="number"></label>
+          <label>JPEG Quality <input id="jpegQuality" type="number"></label>
+          <label>Take Digits <input id="takeDigits" type="number"></label>
+        </div>
+        <div id="detectedDevices" class="device-list"></div>
+        <div id="cameraSettings"></div>
+        <button id="saveSettingsBtn" style="margin-top:12px;">Save Settings</button>
+        <span id="settingsStatus" class="hint"></span>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    let settings = null;
+    let library = [];
+
+    const pages = {
+      record: document.getElementById("recordPage"),
+      review: document.getElementById("reviewPage"),
+      settings: document.getElementById("settingsPage"),
+    };
+    const recordStatusText = document.getElementById("recordStatusText");
+    const recordStatusDetail = document.getElementById("recordStatusDetail");
+    const recordTimer = document.getElementById("recordTimer");
+    const recordTakePill = document.getElementById("recordTakePill");
+    const errorsEl = document.getElementById("errors");
+    const camerasEl = document.getElementById("cameras");
+    const wordSelect = document.getElementById("wordSelect");
+    const selectedWordStatus = document.getElementById("selectedWordStatus");
+    const progressSummary = document.getElementById("progressSummary");
+    const recordBtn = document.getElementById("recordBtn");
+    const stopBtn = document.getElementById("stopBtn");
+    const reviewVideos = document.getElementById("reviewVideos");
+    const reviewControls = document.getElementById("reviewControls");
+    const reviewWordTitle = document.getElementById("reviewWordTitle");
+    const reviewWordMeta = document.getElementById("reviewWordMeta");
+    const reviewWordStatus = document.getElementById("reviewWordStatus");
+    const wordList = document.getElementById("wordList");
+    const reviewSearch = document.getElementById("reviewSearch");
+    const wordSuggestions = document.getElementById("wordSuggestions");
+    const takeSelect = document.getElementById("takeSelect");
+    const reviewStatus = document.getElementById("reviewStatus");
+    let cameraSignature = "";
+    let selectedWord = "";
+    let activeFilter = "all";
+    let lastStatus = null;
+    let activePage = "record";
+
+    async function getJson(url) {
+      const response = await fetch(url);
+      const payload = await response.json();
+      if (!response.ok || payload.ok === false) throw new Error(payload.error || response.statusText);
+      return payload;
+    }
+
+    async function postJson(url, body = {}) {
+      const response = await fetch(url, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
+      const payload = await response.json();
+      if (!response.ok || payload.ok === false) throw new Error(payload.error || response.statusText);
+      return payload;
+    }
+
+    function escapeAttr(value) {
+      return String(value ?? "").replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+    }
+
+    function deviceByPath(path) {
+      return settings.devices.find(device => device.source === path || device.path === path) || null;
+    }
+
+    function modeOptions(device) {
+      if (!device) return [];
+      const options = [];
+      for (const mode of device.modes || []) {
+        const rates = mode.fps_values?.length ? mode.fps_values : [""];
+        for (const fps of rates) {
+          options.push({
+            key: `${mode.fourcc}|${mode.width}|${mode.height}|${fps}`,
+            label: `${mode.width}x${mode.height}${fps ? ` @ ${fps}fps` : ""} ${mode.fourcc}`,
+            fourcc: mode.fourcc,
+            width: mode.width,
+            height: mode.height,
+            fps,
+          });
+        }
+      }
+      return options;
+    }
+
+    function currentModeKey(camera) {
+      return `${camera.fourcc ?? ""}|${camera.width ?? ""}|${camera.height ?? ""}|${camera.fps ?? ""}`;
+    }
+
+    function modeFromKey(key) {
+      const [fourcc, width, height, fps] = String(key || "").split("|");
+      return {fourcc, width, height, fps};
+    }
+
+    function renderDetectedDevices() {
+      const holder = document.getElementById("detectedDevices");
+      holder.innerHTML = "";
+      for (const device of settings.devices) {
+        const count = (device.modes || []).length;
+        const topModes = (device.modes || []).slice(0, 4).map(mode => {
+          const fps = mode.fps_values?.length ? ` up to ${Math.max(...mode.fps_values)}fps` : "";
+          return `${mode.width}x${mode.height}${fps} ${mode.fourcc}`;
+        }).join(" | ");
+        const div = document.createElement("div");
+        div.className = "device-row";
+        div.classList.toggle("blocked", !device.recordable);
+        const source = device.source || device.path;
+        const state = device.recordable ? `${device.kind || "Color camera"} | ${device.stable ? "stable USB path" : "index can change after reconnect"}` : `Not for RGB recording | ${device.kind || "unknown stream"}`;
+        div.innerHTML = `<div><strong>${escapeAttr(device.name)}</strong><div class="mode-summary">${escapeAttr(topModes || "No capture modes reported")}</div><div class="hint">${escapeAttr(state)}${device.warning ? ` | ${escapeAttr(device.warning)}` : ""}</div></div><code>${escapeAttr(source)}</code>`;
+        holder.append(div);
+      }
+    }
+
+    function unloadReviewVideos(clear = false) {
+      reviewVideos.querySelectorAll("video").forEach(video => {
+        video.pause();
+        video.removeAttribute("src");
+        video.load();
+      });
+      if (clear) {
+        reviewVideos.innerHTML = "";
+        reviewStatus.textContent = "";
+      }
+    }
+
+    function showPage(name) {
+      const leavingReview = activePage === "review" && name !== "review";
+      activePage = name;
+      if (leavingReview) unloadReviewVideos(true);
+      Object.entries(pages).forEach(([key, page]) => page.classList.toggle("hidden", key !== name));
+      document.querySelectorAll(".tab").forEach(button => button.classList.toggle("active", button.dataset.page === name));
+      if (name === "review") loadLibrary();
+      if (name === "settings") loadSettings();
+    }
+
+    document.querySelectorAll(".tab").forEach(button => button.addEventListener("click", () => showPage(button.dataset.page)));
+
+    function renderCameras(status) {
+      const byLabel = new Map(status.cameras.map(camera => [camera.label, camera]));
+      const nextSignature = settings.cameras.map(camera => `${camera.label}:${camera.source}`).join("|");
+      if (cameraSignature !== nextSignature) {
+        cameraSignature = nextSignature;
+        camerasEl.innerHTML = "";
+        for (const camera of settings.cameras) {
+          const section = document.createElement("section");
+          section.className = "camera";
+          section.dataset.label = camera.label;
+
+          const title = document.createElement("div");
+          title.className = "camera-title";
+          title.innerHTML = `<strong></strong><span class="camera-source"></span><span class="camera-actual"></span>`;
+
+          const image = document.createElement("img");
+          image.src = `/stream?label=${encodeURIComponent(camera.label)}`;
+          image.alt = camera.display_name;
+
+          section.append(title, image);
+          camerasEl.append(section);
+        }
+      }
+
+      for (const camera of settings.cameras) {
+        const live = byLabel.get(camera.label);
+        const section = camerasEl.querySelector(`[data-label="${CSS.escape(camera.label)}"]`);
+        if (!section) continue;
+        const actual = live?.actual ? `${live.actual.width}x${live.actual.height} @ ${live.actual.fps}fps ${live.actual.fourcc} | live ${live.actual.observed_fps || 0}fps` : "not open";
+        section.querySelector("strong").textContent = camera.display_name;
+        section.querySelector(".camera-source").textContent = camera.source;
+        section.querySelector(".camera-actual").textContent = actual;
+      }
+    }
+
+    function setRecording(recording, reopening = false) {
+      document.body.classList.toggle("recording", recording);
+      recordBtn.disabled = recording || reopening;
+      stopBtn.disabled = !recording;
+      wordSelect.disabled = recording || reopening;
+    }
+
+    function formatDuration(seconds) {
+      const safe = Math.max(0, Number(seconds) || 0);
+      const minutes = Math.floor(safe / 60);
+      const wholeSeconds = Math.floor(safe % 60);
+      const tenths = Math.floor((safe - Math.floor(safe)) * 10);
+      return `${String(minutes).padStart(2, "0")}:${String(wholeSeconds).padStart(2, "0")}.${tenths}`;
+    }
+
+    function selectedLibraryItem() {
+      return library.find(item => item.slug === selectedWord) || null;
+    }
+
+    function updateRecordStatus(status = lastStatus) {
+      const item = selectedLibraryItem();
+      if (status?.reopening) {
+        recordStatusText.textContent = "Reopening cameras";
+        recordStatusDetail.textContent = "Settings were saved. Camera previews will return when the devices are ready.";
+        recordTimer.textContent = "00:00.0";
+        recordTakePill.textContent = "please wait";
+      } else if (status?.recording) {
+        const label = item?.word || status.vocab || "selected word";
+        recordStatusText.textContent = `Recording ${label}`;
+        recordStatusDetail.textContent = item ? `${item.sequence}. ${item.vocab_id}` : status.vocab;
+        recordTimer.textContent = formatDuration(status.duration);
+        recordTakePill.textContent = `take ${String(status.take).padStart(3, "0")}`;
+      } else {
+        recordStatusText.textContent = "Ready";
+        recordStatusDetail.textContent = item ? `${item.sequence}. ${item.word} · ${item.vocab_id}` : "Choose a word and press Record.";
+        recordTimer.textContent = "00:00.0";
+        recordTakePill.textContent = item?.takes?.length ? `${item.takes.length} take(s)` : "take -";
+      }
+    }
+
+    recordBtn.addEventListener("click", async () => {
+      try {
+        const payload = await postJson("/api/start", {vocab: wordSelect.value});
+        setRecording(true);
+        recordStatusText.textContent = `Recording ${payload.word}`;
+        recordStatusDetail.textContent = `${payload.vocab_id}`;
+        recordTakePill.textContent = `take ${String(payload.take).padStart(3, "0")}`;
+      } catch (error) {
+        recordStatusText.textContent = error.message;
+      }
+    });
+
+    stopBtn.addEventListener("click", async () => {
+      try {
+        const payload = await postJson("/api/stop");
+        setRecording(false);
+        recordStatusText.textContent = `Saved ${payload.files.length} files`;
+        loadLibrary();
+      } catch (error) {
+        recordStatusText.textContent = error.message;
+      }
+    });
+
+    async function refreshStatus() {
+      try {
+        const status = await getJson("/api/status");
+        lastStatus = status;
+        setRecording(status.recording, status.reopening);
+        const visibleErrors = status.reopening ? status.errors.filter(error => error !== "Reopening cameras...") : status.errors;
+        errorsEl.classList.toggle("hidden", visibleErrors.length === 0);
+        errorsEl.innerHTML = visibleErrors.map(error => `<div>${error}</div>`).join("");
+        const settingsStatus = document.getElementById("settingsStatus");
+        if (activePage === "settings" && settingsStatus.textContent.includes("Reopening")) {
+          settingsStatus.textContent = status.reopening ? "Saved. Reopening cameras..." : (status.errors.length ? "Saved. Some cameras need attention." : "Saved. Cameras ready.");
+        }
+        updateRecordStatus(status);
+        renderCameras(status);
+      } catch (_) {
+        recordStatusText.textContent = "Disconnected";
+      }
+    }
+
+    async function loadSettings() {
+      settings = await getJson("/api/settings");
+      document.getElementById("backend").value = settings.backend;
+      document.getElementById("outputRoot").value = settings.output_root;
+      document.getElementById("videoExtension").value = settings.video_extension;
+      document.getElementById("videoCodec").value = settings.video_codec;
+      document.getElementById("previewWidth").value = settings.preview_jpeg_width ?? "";
+      document.getElementById("previewFps").value = settings.preview_fps;
+      document.getElementById("jpegQuality").value = settings.preview_jpeg_quality;
+      document.getElementById("takeDigits").value = settings.take_digits;
+      renderDetectedDevices();
+
+      const holder = document.getElementById("cameraSettings");
+      holder.innerHTML = "";
+      settings.cameras.forEach((camera, index) => {
+        const div = document.createElement("div");
+        div.className = "camera-settings";
+        div.dataset.index = index;
+        const devices = settings.devices.map(device => {
+          const source = device.source || device.path;
+          const selected = device.source === camera.source || device.path === camera.source;
+          const disabled = !device.recordable && !selected ? "disabled" : "";
+          const label = `${device.recordable ? "" : "Not RGB - "}${device.name} | ${device.kind || "Camera"} (${source})`;
+          return `<option value="${escapeAttr(source)}" ${selected ? "selected" : ""} ${disabled}>${escapeAttr(label)}</option>`;
+        }).join("");
+        div.innerHTML = `
+          <h3>${escapeAttr(camera.display_name || camera.label)}</h3>
+          <div class="settings-grid">
+            <label>Dataset Role <input data-field="label" value="${escapeAttr(camera.label ?? "")}" readonly></label>
+            <label>Display Name <input data-field="display_name" value="${escapeAttr(camera.display_name ?? "")}"></label>
+            <label>Folder <input data-field="folder" value="${escapeAttr(camera.folder ?? "")}"></label>
+            <label>Device <select data-field="source">${devices}</select></label>
+            <label>Camera Mode <select data-role="mode"></select></label>
+            <input data-field="width" type="hidden" value="${camera.width ?? ""}">
+            <input data-field="height" type="hidden" value="${camera.height ?? ""}">
+            <input data-field="fps" type="hidden" value="${camera.fps ?? ""}">
+            <input data-field="fourcc" type="hidden" value="${escapeAttr(camera.fourcc ?? "")}">
+          </div>
+          <div class="mode-summary" data-role="summary"></div>
+        `;
+        holder.append(div);
+        setupCameraSettings(div, camera);
+      });
+    }
+
+    function setupCameraSettings(row, camera) {
+      const sourceSelect = row.querySelector('[data-field="source"]');
+      const modeSelect = row.querySelector('[data-role="mode"]');
+      const summary = row.querySelector('[data-role="summary"]');
+
+      function rebuildModes() {
+        const device = deviceByPath(sourceSelect.value);
+        const options = modeOptions(device);
+        const current = currentModeKey({
+          fourcc: row.querySelector('[data-field="fourcc"]').value,
+          width: row.querySelector('[data-field="width"]').value,
+          height: row.querySelector('[data-field="height"]').value,
+          fps: row.querySelector('[data-field="fps"]').value,
+        });
+        modeSelect.innerHTML = `<option value="">Camera default</option>` + options.map(option => (
+          `<option value="${escapeAttr(option.key)}" ${option.key === current ? "selected" : ""}>${escapeAttr(option.label)}</option>`
+        )).join("");
+        if (!device) {
+          summary.textContent = "No device selected";
+        } else if (!device.recordable) {
+          summary.textContent = `${device.kind}: ${device.warning || "Choose a color camera stream."}`;
+        } else {
+          summary.textContent = `${device.kind || "Color camera"}: ${options.length} selectable mode choices`;
+        }
+      }
+
+      sourceSelect.addEventListener("change", () => {
+        row.querySelector('[data-field="width"]').value = "";
+        row.querySelector('[data-field="height"]').value = "";
+        row.querySelector('[data-field="fps"]').value = "";
+        row.querySelector('[data-field="fourcc"]').value = "";
+        rebuildModes();
+      });
+
+      modeSelect.addEventListener("change", () => {
+        const {fourcc, width, height, fps} = modeFromKey(modeSelect.value);
+        row.querySelector('[data-field="fourcc"]').value = fourcc || "";
+        row.querySelector('[data-field="width"]').value = width || "";
+        row.querySelector('[data-field="height"]').value = height || "";
+        row.querySelector('[data-field="fps"]').value = fps || "";
+      });
+
+      rebuildModes();
+    }
+
+    function collectSettings() {
+      const cameras = [...document.querySelectorAll(".camera-settings")].map(row => {
+        const camera = {};
+        row.querySelectorAll("[data-field]").forEach(input => camera[input.dataset.field] = input.value);
+        const device = deviceByPath(camera.source);
+        if (device && !device.recordable) {
+          throw new Error(`${camera.display_name || camera.label} is set to ${device.kind}. Choose a color camera stream.`);
+        }
+        return camera;
+      });
+      return {
+        backend: document.getElementById("backend").value,
+        output_root: document.getElementById("outputRoot").value,
+        video_extension: document.getElementById("videoExtension").value,
+        video_codec: document.getElementById("videoCodec").value,
+        preview_jpeg_width: document.getElementById("previewWidth").value,
+        preview_fps: document.getElementById("previewFps").value,
+        preview_jpeg_quality: document.getElementById("jpegQuality").value,
+        take_digits: document.getElementById("takeDigits").value,
+        cameras,
+      };
+    }
+
+    document.getElementById("saveSettingsBtn").addEventListener("click", async () => {
+      const label = document.getElementById("settingsStatus");
+      const button = document.getElementById("saveSettingsBtn");
+      try {
+        button.disabled = true;
+        label.textContent = "Saving settings...";
+        const payload = await postJson("/api/settings", collectSettings());
+        label.textContent = payload.reopening ? "Saved. Reopening cameras..." : "Saved.";
+        await refreshStatus();
+      } catch (error) {
+        label.textContent = error.message;
+      } finally {
+        button.disabled = false;
+      }
+    });
+
+    async function loadLibrary() {
+      const payload = await getJson("/api/library");
+      library = payload.vocabs;
+      if (!selectedWord || !library.some(item => item.slug === selectedWord)) {
+        selectedWord = library.find(item => item.status !== "done")?.slug || library[0]?.slug || "";
+      }
+      renderRecordWordSelect();
+      renderProgressSummary();
+      renderWordSuggestions();
+      renderWordList();
+      updateTakeSelect();
+      if (activePage === "review") {
+        renderReview();
+      } else {
+        unloadReviewVideos(true);
+      }
+      updateRecordStatus();
+    }
+
+    function statusLabel(status) {
+      if (status === "done") return "done";
+      if (status === "needs_review") return "needs review";
+      if (status === "needs_recording") return "retake needed";
+      if (status === "not_recorded") return "not recorded";
+      return status || "unknown";
+    }
+
+    function setStatusPill(element, status) {
+      element.className = `status-pill ${status || ""}`;
+      element.textContent = statusLabel(status);
+    }
+
+    function renderProgressSummary() {
+      const total = library.filter(item => item.sequence).length;
+      const done = library.filter(item => item.status === "done").length;
+      const recorded = library.filter(item => item.takes.length > 0).length;
+      const mandatoryDone = library.filter(item => item.mandatory === "yes" && item.status === "done").length;
+      const mandatoryTotal = library.filter(item => item.mandatory === "yes").length;
+      progressSummary.textContent = `${done}/${total} words accepted | ${recorded}/${total} recorded | mandatory ${mandatoryDone}/${mandatoryTotal} accepted`;
+    }
+
+    function renderRecordWordSelect() {
+      wordSelect.innerHTML = library.filter(item => item.sequence).map(item => (
+        `<option value="${escapeAttr(item.slug)}" ${item.slug === selectedWord ? "selected" : ""}>${escapeAttr(item.sequence)}. ${escapeAttr(item.word)} · ${escapeAttr(item.vocab_id)} · ${statusLabel(item.status)}</option>`
+      )).join("");
+      const item = library.find(entry => entry.slug === wordSelect.value);
+      if (item) setStatusPill(selectedWordStatus, item.status);
+      updateRecordStatus();
+    }
+
+    wordSelect.addEventListener("change", () => {
+      selectedWord = wordSelect.value;
+      const item = library.find(entry => entry.slug === selectedWord);
+      if (item) setStatusPill(selectedWordStatus, item.status);
+      updateRecordStatus();
+    });
+
+    function renderWordSuggestions() {
+      wordSuggestions.innerHTML = library.filter(item => item.sequence).map(item => (
+        `<option value="${escapeAttr(item.word)}">${escapeAttr(item.sequence)} · ${escapeAttr(item.vocab_id)} · ${statusLabel(item.status)}</option>`
+      )).join("") + library.filter(item => item.sequence).map(item => (
+        `<option value="${escapeAttr(item.vocab_id)}">${escapeAttr(item.sequence)} · ${escapeAttr(item.word)} · ${statusLabel(item.status)}</option>`
+      )).join("");
+    }
+
+    function matchesFilter(item) {
+      if (activeFilter === "all") return true;
+      if (activeFilter === "recorded") return item.takes.length > 0;
+      return item.status === activeFilter;
+    }
+
+    function matchesSearch(item) {
+      const query = reviewSearch.value.trim().toLowerCase();
+      if (!query) return true;
+      return [item.word, item.vocab_id, item.sequence, item.slug, item.category].some(value => String(value || "").toLowerCase().includes(query));
+    }
+
+    function filteredLibrary() {
+      return library.filter(item => matchesFilter(item) && matchesSearch(item));
+    }
+
+    function renderWordList() {
+      wordList.innerHTML = "";
+      const items = filteredLibrary();
+      if (items.length === 0) {
+        wordList.innerHTML = `<div class="hint">No words match this filter.</div>`;
+        return;
+      }
+      for (const item of items) {
+        const button = document.createElement("button");
+        button.innerHTML = `<span>${escapeAttr(item.sequence ? `${item.sequence}. ` : "")}${escapeAttr(item.word || item.name)}</span><br><span class="hint">${escapeAttr(item.vocab_id || item.slug)} · ${statusLabel(item.status)} · ${item.takes.length} take(s)</span>`;
+        button.classList.toggle("active", item.slug === selectedWord);
+        button.addEventListener("click", () => {
+          selectedWord = item.slug;
+          renderWordList();
+          updateTakeSelect();
+          renderReview(true);
+          renderRecordWordSelect();
+          updateRecordStatus();
+        });
+        wordList.append(button);
+      }
+    }
+
+    document.querySelectorAll("[data-filter]").forEach(button => {
+      button.addEventListener("click", () => {
+        activeFilter = button.dataset.filter;
+        document.querySelectorAll("[data-filter]").forEach(item => item.classList.toggle("active", item === button));
+        const first = filteredLibrary()[0];
+        selectedWord = first ? first.slug : "";
+        renderWordList();
+        updateTakeSelect();
+        renderReview();
+        renderRecordWordSelect();
+        updateRecordStatus();
+      });
+    });
+
+    reviewSearch.addEventListener("input", () => {
+      const exact = library.find(item => item.word === reviewSearch.value || item.vocab_id === reviewSearch.value);
+      if (exact) selectedWord = exact.slug;
+      else {
+        const first = filteredLibrary()[0];
+        selectedWord = first ? first.slug : "";
+      }
+      renderWordList();
+      updateTakeSelect();
+      renderReview();
+      renderRecordWordSelect();
+      updateRecordStatus();
+    });
+
+    function updateTakeSelect() {
+      const vocab = library.find(item => item.slug === selectedWord);
+      takeSelect.innerHTML = vocab ? vocab.takes.map(take => `<option value="${take.take}">take ${String(take.take).padStart(3, "0")}</option>`).join("") : "";
+    }
+
+    function selectedTake() {
+      const vocab = library.find(item => item.slug === selectedWord);
+      if (!vocab) return null;
+      return vocab.takes.find(take => String(take.take) === String(takeSelect.value)) || null;
+    }
+
+    function nextNeedsReviewSlug(excludeSlug = "") {
+      const visible = filteredLibrary().find(item => item.slug !== excludeSlug && item.status === "needs_review" && item.takes.length > 0);
+      if (visible) return visible.slug;
+      const global = library.find(item => item.slug !== excludeSlug && item.status === "needs_review" && item.takes.length > 0);
+      return global?.slug || "";
+    }
+
+    function renderReview(autoplay = false) {
+      unloadReviewVideos();
+      const vocab = library.find(item => item.slug === selectedWord);
+      const take = selectedTake();
+      reviewControls.classList.toggle("hidden", !take || take.files.length === 0);
+      reviewWordStatus.classList.toggle("hidden", !vocab);
+      if (vocab) setStatusPill(reviewWordStatus, vocab.status);
+      reviewWordTitle.textContent = vocab?.word || "Choose a word";
+      reviewWordMeta.textContent = vocab ? `${vocab.sequence}. ${vocab.vocab_id} | ${vocab.takes.length} take(s)` : "";
+      if (!take || take.files.length === 0) {
+        const message = vocab ? `${vocab.word} has no reviewable take selected.` : "No recorded word selected.";
+        reviewVideos.innerHTML = `<div class="review-empty">${escapeAttr(message)}</div>`;
+        reviewStatus.textContent = vocab ? statusLabel(vocab.status) : "";
+        return;
+      }
+      reviewStatus.textContent = `${vocab?.word || selectedWord} · take ${String(take.take).padStart(3, "0")} · ${statusLabel(vocab?.status)}${vocab?.accepted_take ? ` · accepted take ${String(vocab.accepted_take).padStart(3, "0")}` : ""}`;
+      for (const file of take.files) {
+        const wrap = document.createElement("section");
+        wrap.className = "camera";
+        wrap.innerHTML = `<div class="video-title">${file.label || file.name}</div><video controls muted playsinline preload="metadata" src="${file.url}"></video>`;
+        reviewVideos.append(wrap);
+      }
+      if (autoplay) setTimeout(() => playAllVideos(), 300);
+    }
+
+    takeSelect.addEventListener("change", () => renderReview(true));
+    document.getElementById("refreshLibraryBtn").addEventListener("click", loadLibrary);
+    async function playAllVideos() {
+      const videos = [...reviewVideos.querySelectorAll("video")];
+      videos.forEach(video => video.currentTime = 0);
+      for (const video of videos) {
+        try { await video.play(); } catch (_) {}
+      }
+    }
+    document.getElementById("playAllBtn").addEventListener("click", playAllVideos);
+    document.getElementById("restartAllBtn").addEventListener("click", () => {
+      reviewVideos.querySelectorAll("video").forEach(video => {
+        video.pause();
+        video.currentTime = 0;
+      });
+    });
+
+    async function reviewSelectedTake(accepted) {
+      const currentSlug = selectedWord;
+      const take = selectedTake();
+      if (!selectedWord || !take) return;
+      await postJson("/api/review", {slug: selectedWord, take: take.take, accepted});
+      await loadLibrary();
+      selectedWord = nextNeedsReviewSlug(currentSlug);
+      renderWordList();
+      updateTakeSelect();
+      renderReview(false);
+      renderRecordWordSelect();
+      updateRecordStatus();
+    }
+
+    document.getElementById("acceptTakeBtn").addEventListener("click", () => reviewSelectedTake(true));
+    document.getElementById("rejectTakeBtn").addEventListener("click", () => reviewSelectedTake(false));
+    document.getElementById("deleteTakeBtn").addEventListener("click", async () => {
+      const take = selectedTake();
+      const vocab = library.find(item => item.slug === selectedWord);
+      if (!selectedWord || !take || !vocab) return;
+      const label = `${vocab.word} take ${String(take.take).padStart(3, "0")}`;
+      if (!confirm(`Delete ${label}? This removes the video files and updates the CSV.`)) return;
+      await postJson("/api/delete_take", {slug: selectedWord, take: take.take});
+      await loadLibrary();
+      renderReview(false);
+    });
+
+    async function boot() {
+      await loadSettings();
+      await refreshStatus();
+      await loadLibrary();
+      setInterval(refreshStatus, 500);
+    }
+
+    boot();
+  </script>
+</body>
+</html>
+"""
+
+
+def json_bytes(payload: dict[str, Any]) -> bytes:
+    return json.dumps(payload, indent=None).encode("utf-8")
+
+
+def scan_library(include_progress: bool = True) -> list[dict[str, Any]]:
+    root = output_root()
+    vocab_map = vocabulary_by_slug()
+    progress = sync_progress_csv() if include_progress else read_progress_rows()
+    if not root.exists():
+        return [
+            {
+                "slug": row["slug"],
+                "name": row["word"],
+                "word": row["word"],
+                "vocab_id": row["vocab_id"],
+                "sequence": row["sequence"],
+                "set_no": row["set_no"],
+                "mandatory": row["mandatory"],
+                "status": progress.get(row["slug"], {}).get("status", "not_recorded"),
+                "accepted_take": progress.get(row["slug"], {}).get("accepted_take", ""),
+                "takes": [],
+            }
+            for row in load_vocabulary()
+        ]
+
+    by_slug: dict[str, dict[str, Any]] = {}
+    take_pattern = re.compile(r"_take_(\d+)\.")
+    folder_to_label = {camera["folder"]: camera["display_name"] for camera in config.CAMERAS}
+    folder_order = {camera["folder"]: index for index, camera in enumerate(config.CAMERAS)}
+    for vocab_dir in sorted(path for path in root.iterdir() if path.is_dir()):
+        takes: dict[int, list[dict[str, Any]]] = {}
+        for file_path in sorted(vocab_dir.rglob(f"*{config.VIDEO_EXTENSION}")):
+            match = take_pattern.search(file_path.name)
+            if not match:
+                continue
+            take = int(match.group(1))
+            folder = file_path.parent.name
+            rel = file_path.relative_to(root)
+            takes.setdefault(take, []).append(
+                {
+                    "name": file_path.name,
+                    "label": folder_to_label.get(folder, folder),
+                    "order": folder_order.get(folder, 99),
+                    "path": str(file_path),
+                    "url": f"/proxy/{quote(str(rel))}",
+                }
+            )
+        slug = vocab_dir.name
+        vocab = vocab_map.get(slug)
+        if takes:
+            row = progress.get(slug, {})
+            by_slug[slug] = {
+                "slug": slug,
+                "name": vocab["word"] if vocab else slug,
+                "word": vocab["word"] if vocab else slug,
+                "vocab_id": vocab["vocab_id"] if vocab else slug,
+                "sequence": vocab["sequence"] if vocab else "",
+                "set_no": vocab["set_no"] if vocab else "",
+                "mandatory": vocab["mandatory"] if vocab else "",
+                "status": row.get("status", "unlisted"),
+                "accepted_take": row.get("accepted_take", ""),
+                "rejected_takes": row.get("rejected_takes", ""),
+                "takes": [
+                    {"take": take, "files": sorted(files, key=lambda item: (item["order"], item["label"]))}
+                    for take, files in sorted(takes.items())
+                ],
+            }
+
+    for vocab in load_vocabulary():
+        by_slug.setdefault(
+            vocab["slug"],
+            {
+                "slug": vocab["slug"],
+                "name": vocab["word"],
+                "word": vocab["word"],
+                "vocab_id": vocab["vocab_id"],
+                "sequence": vocab["sequence"],
+                "set_no": vocab["set_no"],
+                "mandatory": vocab["mandatory"],
+                "status": progress.get(vocab["slug"], {}).get("status", "not_recorded"),
+                "accepted_take": progress.get(vocab["slug"], {}).get("accepted_take", ""),
+                "rejected_takes": progress.get(vocab["slug"], {}).get("rejected_takes", ""),
+                "takes": [],
+            },
+        )
+
+    return sorted(by_slug.values(), key=lambda item: int(float(item.get("sequence") or 999999)))
+
+
+def safe_recording_path(raw_relative: str) -> Path | None:
+    root = output_root()
+    relative = Path(unquote(raw_relative))
+    path = (root / relative).resolve()
+    if root not in path.parents or not path.is_file():
+        return None
+    return path
+
+
+def review_proxy_path(source: Path) -> Path:
+    rel = source.relative_to(output_root())
+    return review_cache_root() / rel.with_suffix(".h264.mp4")
+
+
+def ensure_review_proxy(source: Path) -> Path:
+    proxy = review_proxy_path(source)
+    if proxy.exists() and proxy.stat().st_mtime >= source.stat().st_mtime:
+        return proxy
+
+    proxy.parent.mkdir(parents=True, exist_ok=True)
+    temp = proxy.with_suffix(".tmp.mp4")
+    command = [
+        "ffmpeg",
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        str(source),
+        "-an",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "22",
+        "-pix_fmt",
+        "yuv420p",
+        "-movflags",
+        "+faststart",
+        str(temp),
+    ]
+    subprocess.run(command, check=True)
+    temp.replace(proxy)
+    return proxy
+
+
+class RecorderHandler(BaseHTTPRequestHandler):
+    server_version = "ThreeWebcamRecorder/2.0"
+
+    def log_message(self, format: str, *args: Any) -> None:
+        return
+
+    def send_json(self, payload: dict[str, Any], status: HTTPStatus = HTTPStatus.OK) -> None:
+        body = json_bytes(payload)
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def send_bytes(self, body: bytes, content_type: str, status: HTTPStatus = HTTPStatus.OK) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def read_json(self) -> dict[str, Any]:
+        length = int(self.headers.get("Content-Length", "0"))
+        if length <= 0:
+            return {}
+        return json.loads(self.rfile.read(length).decode("utf-8"))
+
+    def do_GET(self) -> None:
+        parsed = urlparse(self.path)
+        if parsed.path == "/":
+            self.send_bytes(APP_HTML.encode("utf-8"), "text/html; charset=utf-8")
+            return
+        if parsed.path == "/api/status":
+            self.send_json({"ok": True, **STATE.status()})
+            return
+        if parsed.path == "/api/settings":
+            self.send_json({"ok": True, **current_settings()})
+            return
+        if parsed.path == "/api/library":
+            self.send_json({"ok": True, "vocabs": scan_library()})
+            return
+        if parsed.path == "/api/vocabulary":
+            self.send_json({"ok": True, "vocabulary": load_vocabulary(), "progress": list(sync_progress_csv().values())})
+            return
+        if parsed.path == "/stream":
+            self.handle_stream(parsed.query)
+            return
+        if parsed.path.startswith("/media/"):
+            self.handle_media(parsed.path.removeprefix("/media/"))
+            return
+        if parsed.path.startswith("/proxy/"):
+            self.handle_proxy(parsed.path.removeprefix("/proxy/"))
+            return
+        self.send_json({"ok": False, "error": "Not found"}, HTTPStatus.NOT_FOUND)
+
+    def do_POST(self) -> None:
+        try:
+            payload = self.read_json()
+            if self.path == "/api/start":
+                self.send_json({"ok": True, **STATE.start_recording(str(payload.get("vocab", "")))})
+                return
+            if self.path == "/api/stop":
+                self.send_json({"ok": True, **STATE.stop_recording()})
+                return
+            if self.path == "/api/settings":
+                with STATE.lock:
+                    if STATE.recording:
+                        raise RuntimeError("Stop recording before changing settings.")
+                    if STATE.reopening:
+                        raise RuntimeError("Camera settings are already being applied.")
+                apply_settings(payload)
+                STATE.reopen_cameras_background()
+                self.send_json({"ok": True, "reopening": True})
+                return
+            if self.path == "/api/review":
+                row = update_take_review(
+                    sanitize_vocab(str(payload.get("slug", ""))),
+                    int(payload.get("take", 0)),
+                    bool(payload.get("accepted", False)),
+                    str(payload.get("reviewer", "")),
+                )
+                self.send_json({"ok": True, "progress": row})
+                return
+            if self.path == "/api/delete_take":
+                result = delete_take(
+                    sanitize_vocab(str(payload.get("slug", ""))),
+                    int(payload.get("take", 0)),
+                )
+                self.send_json({"ok": True, **result})
+                return
+            self.send_json({"ok": False, "error": "Not found"}, HTTPStatus.NOT_FOUND)
+        except Exception as exc:
+            self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+
+    def handle_stream(self, query: str) -> None:
+        params = parse_qs(query)
+        label = params.get("label", [""])[0]
+        worker = STATE.worker_by_label(label)
+
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+
+        frame_interval = 1.0 / max(int(config.PREVIEW_FPS), 1)
+        while True:
+            if worker is None:
+                data = placeholder_jpeg("Camera not open")
+            else:
+                frame = worker.latest_frame()
+                data = placeholder_jpeg("Waiting for frame") if frame is None else self.encode_preview(frame)
+            try:
+                self.wfile.write(b"--frame\r\n")
+                self.wfile.write(b"Content-Type: image/jpeg\r\n")
+                self.wfile.write(f"Content-Length: {len(data)}\r\n\r\n".encode("ascii"))
+                self.wfile.write(data)
+                self.wfile.write(b"\r\n")
+            except (BrokenPipeError, ConnectionResetError):
+                break
+            time.sleep(frame_interval)
+
+    def encode_preview(self, frame: np.ndarray) -> bytes:
+        preview = fit_frame(frame, int(config.PREVIEW_JPEG_WIDTH or 0))
+        ok, encoded = cv2.imencode(".jpg", preview, [int(cv2.IMWRITE_JPEG_QUALITY), int(config.PREVIEW_JPEG_QUALITY)])
+        return encoded.tobytes() if ok else placeholder_jpeg("JPEG error")
+
+    def handle_media(self, raw_relative: str) -> None:
+        path = safe_recording_path(raw_relative)
+        if path is None:
+            self.send_json({"ok": False, "error": "Media not found"}, HTTPStatus.NOT_FOUND)
+            return
+        self.send_video_file(path)
+
+    def handle_proxy(self, raw_relative: str) -> None:
+        source = safe_recording_path(raw_relative)
+        if source is None:
+            self.send_json({"ok": False, "error": "Media not found"}, HTTPStatus.NOT_FOUND)
+            return
+        try:
+            self.send_video_file(ensure_review_proxy(source))
+        except Exception as exc:
+            self.send_json({"ok": False, "error": f"Could not prepare review video: {exc}"}, HTTPStatus.INTERNAL_SERVER_ERROR)
+
+    def send_video_file(self, path: Path) -> None:
+        file_size = path.stat().st_size
+        range_header = self.headers.get("Range")
+        start = 0
+        end = file_size - 1
+        status = HTTPStatus.OK
+        if range_header:
+            match = re.match(r"bytes=(\d*)-(\d*)", range_header)
+            if match:
+                if match.group(1):
+                    start = int(match.group(1))
+                if match.group(2):
+                    end = int(match.group(2))
+                status = HTTPStatus.PARTIAL_CONTENT
+
+        start = max(0, min(start, file_size - 1))
+        end = max(start, min(end, file_size - 1))
+        length = end - start + 1
+        self.send_response(status)
+        self.send_header("Content-Type", "video/mp4")
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(length))
+        if status == HTTPStatus.PARTIAL_CONTENT:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
+        self.end_headers()
+        with path.open("rb") as file:
+            file.seek(start)
+            remaining = length
+            while remaining > 0:
+                chunk = file.read(min(1024 * 1024, remaining))
+                if not chunk:
+                    break
+                try:
+                    self.wfile.write(chunk)
+                except (BrokenPipeError, ConnectionResetError):
+                    break
+                remaining -= len(chunk)
+
+
+def main() -> int:
+    STATE.reopen_cameras()
+    server = make_server()
+    host, port = server.server_address
+    url = f"http://{host}:{port}"
+    print(f"Recorder running at {url}", flush=True)
+    webbrowser.open(url)
+
+    def stop_server(signum: int, frame: Any) -> None:
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGINT, stop_server)
+    signal.signal(signal.SIGTERM, stop_server)
+
+    try:
+        server.serve_forever()
+    finally:
+        STATE.close()
+        server.server_close()
+        print("Recorder stopped.", flush=True)
+    return 0
+
+
+def make_server() -> ThreadingHTTPServer:
+    preferred_port = int(config.SERVER_PORT)
+    for port in range(preferred_port, preferred_port + 20):
+        try:
+            return ThreadingHTTPServer((config.SERVER_HOST, port), RecorderHandler)
+        except OSError as exc:
+            if exc.errno != 98:
+                raise
+    raise RuntimeError(f"No free port found from {preferred_port} to {preferred_port + 19}.")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
