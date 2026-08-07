@@ -104,6 +104,72 @@ def fit_frame(frame: np.ndarray, width: int) -> np.ndarray:
     return cv2.resize(frame, (width, preview_height), interpolation=cv2.INTER_AREA)
 
 
+MIN_WIDTH = int(getattr(config, "MIN_WIDTH", 1280))
+MIN_HEIGHT = int(getattr(config, "MIN_HEIGHT", 720))
+MIN_FPS = int(getattr(config, "MIN_FPS", 24))
+PREFERRED_WIDTH = int(getattr(config, "PREFERRED_WIDTH", 1920))
+PREFERRED_HEIGHT = int(getattr(config, "PREFERRED_HEIGHT", 1080))
+PREFERRED_FPS = int(getattr(config, "PREFERRED_FPS", 30))
+
+QUALITY_FLOOR_TEXT = f"{MIN_WIDTH}x{MIN_HEIGHT} @ {MIN_FPS}fps"
+
+
+def resolution_ok(width: Any, height: Any) -> bool:
+    try:
+        return int(width) >= MIN_WIDTH and int(height) >= MIN_HEIGHT
+    except (TypeError, ValueError):
+        return False
+
+
+def fps_ok(fps: Any) -> bool:
+    """Unknown fps passes here; the real value is verified against the open camera."""
+    if fps in (None, "", 0):
+        return True
+    try:
+        return float(fps) >= MIN_FPS
+    except (TypeError, ValueError):
+        return False
+
+
+def mode_meets_floor(mode: dict[str, Any]) -> bool:
+    if not resolution_ok(mode.get("width"), mode.get("height")):
+        return False
+    rates = mode.get("fps_values") or []
+    return any(float(rate) >= MIN_FPS for rate in rates) if rates else True
+
+
+def mode_rank(mode: dict[str, Any], fps: int | None) -> tuple:
+    """Higher is better. Prefer the preferred size, then bigger, then ~30fps, then MJPG."""
+    width = int(mode.get("width") or 0)
+    height = int(mode.get("height") or 0)
+    exact_size = 1 if (width, height) == (PREFERRED_WIDTH, PREFERRED_HEIGHT) else 0
+    rate = float(fps or 0)
+    exact_fps = 1 if rate == PREFERRED_FPS else 0
+    # MJPG is compressed on the wire, so it costs far less USB bandwidth than YUYV.
+    compressed = 1 if str(mode.get("fourcc", "")).upper() == "MJPG" else 0
+    return (exact_size, width * height, exact_fps, rate, compressed)
+
+
+def best_mode(modes: list[dict[str, Any]]) -> dict[str, Any] | None:
+    best = None
+    best_key = None
+    for mode in modes:
+        if not mode_meets_floor(mode):
+            continue
+        rates = [r for r in (mode.get("fps_values") or []) if float(r) >= MIN_FPS] or [None]
+        for rate in rates:
+            key = mode_rank(mode, rate)
+            if best_key is None or key > best_key:
+                best_key = key
+                best = {
+                    "fourcc": mode.get("fourcc") or None,
+                    "width": mode.get("width"),
+                    "height": mode.get("height"),
+                    "fps": int(rate) if rate else None,
+                }
+    return best
+
+
 def sanitize_vocab(value: str) -> str:
     cleaned = value.strip().lower()
     cleaned = re.sub(r"\s+", "_", cleaned)
@@ -609,16 +675,24 @@ def list_camera_devices() -> list[dict[str, Any]]:
         modes = enumerate_modes(path)
         name = names.get(path, device_name_from_sysfs(device))
         stream = device_stream_info(name, modes)
+        for mode in modes:
+            mode["meets_floor"] = mode_meets_floor(mode)
+        qualifying = [mode for mode in modes if mode["meets_floor"]]
+        recommended = best_mode(modes) if stream["recordable"] else None
+        warning = stream["warning"]
+        if stream["recordable"] and not qualifying:
+            warning = f"No mode reaches the {QUALITY_FLOOR_TEXT} minimum. This camera cannot be used."
         devices.append(
             {
                 "path": path,
                 "source": stable_paths.get(path, path),
                 "name": name,
                 "modes": modes,
-                "usable": bool(modes) and bool(stream["recordable"]),
-                "recordable": bool(stream["recordable"]),
+                "usable": bool(qualifying) and bool(stream["recordable"]),
+                "recordable": bool(stream["recordable"]) and bool(qualifying),
                 "kind": stream["kind"],
-                "warning": stream["warning"],
+                "warning": warning,
+                "recommended": recommended,
                 "stable": path in stable_paths,
             }
         )
@@ -639,13 +713,20 @@ def list_generic_camera_devices(limit: int = 10) -> list[dict[str, Any]]:
             modes = []
         capture.release()
         if ok:
+            for mode in modes:
+                mode["meets_floor"] = mode_meets_floor(mode)
+            qualifying = [mode for mode in modes if mode["meets_floor"]]
             devices.append(
                 {
                     "path": str(index),
                     "source": str(index),
                     "name": f"Camera {index}",
                     "modes": modes,
-                    "usable": True,
+                    "usable": bool(qualifying),
+                    "recordable": bool(qualifying),
+                    "kind": "Color camera",
+                    "warning": "" if qualifying else f"Below the {QUALITY_FLOOR_TEXT} minimum.",
+                    "recommended": best_mode(modes),
                     "stable": False,
                 }
             )
@@ -716,6 +797,12 @@ def current_settings() -> dict[str, Any]:
         "cameras": config.CAMERAS,
         "devices": list_camera_devices(),
         "vocabulary_count": len(load_vocabulary()),
+        "limits": {
+            "min_width": MIN_WIDTH,
+            "min_height": MIN_HEIGHT,
+            "min_fps": MIN_FPS,
+            "text": QUALITY_FLOOR_TEXT,
+        },
     }
 
 
@@ -745,6 +832,16 @@ def apply_settings(payload: dict[str, Any]) -> None:
         )
     if len(cameras) != 3:
         raise ValueError("Exactly three cameras are required.")
+    for camera in cameras:
+        name = camera["display_name"]
+        if not resolution_ok(camera["width"], camera["height"]):
+            requested = f"{camera['width'] or '?'}x{camera['height'] or '?'}"
+            raise ValueError(
+                f"{name}: {requested} is below the {QUALITY_FLOOR_TEXT} minimum. "
+                "Pick an explicit mode instead of the camera default."
+            )
+        if not fps_ok(camera["fps"]):
+            raise ValueError(f"{name}: {camera['fps']}fps is below the {MIN_FPS}fps minimum.")
     config.CAMERAS = cameras
     write_config_file()
 
@@ -767,6 +864,17 @@ SERVER_PORT = {config.SERVER_PORT!r}
 # OpenCV backend. Linux usually uses "v4l2".
 # Other useful values are "auto", "dshow" for Windows, and "avfoundation" for macOS.
 CAMERA_BACKEND = {config.CAMERA_BACKEND!r}
+
+# Dataset quality floor. Every angle must clear this or recording is refused,
+# and Settings will not offer modes below it.
+MIN_WIDTH = {MIN_WIDTH!r}
+MIN_HEIGHT = {MIN_HEIGHT!r}
+MIN_FPS = {MIN_FPS!r}
+
+# Preferred mode. Settings picks the closest match to this that a camera can do.
+PREFERRED_WIDTH = {PREFERRED_WIDTH!r}
+PREFERRED_HEIGHT = {PREFERRED_HEIGHT!r}
+PREFERRED_FPS = {PREFERRED_FPS!r}
 
 # Three physical camera streams.
 # Keep this order as left, middle, right so saved folders stay consistent.
@@ -1052,6 +1160,23 @@ class RecorderState:
             workers = list(self.workers)
         if len(workers) != 3:
             raise RuntimeError("All three cameras must be open before recording.")
+
+        problems = []
+        for worker in workers:
+            name = worker.camera["display_name"]
+            actual = worker.actual
+            if not resolution_ok(actual.get("width"), actual.get("height")):
+                problems.append(
+                    f"{name} negotiated {actual.get('width')}x{actual.get('height')}, "
+                    f"below the {QUALITY_FLOOR_TEXT} minimum"
+                )
+            live_fps = worker.observed_fps
+            if live_fps < 1:
+                problems.append(f"{name} is not delivering frames (live {live_fps:.1f}fps)")
+            elif live_fps < MIN_FPS * 0.8:
+                problems.append(f"{name} is only delivering {live_fps:.1f}fps, under the {MIN_FPS}fps minimum")
+        if problems:
+            raise RuntimeError("Cannot record: " + "; ".join(problems) + ".")
 
         take = next_take_number(slug)
         created_paths = []
@@ -1376,11 +1501,20 @@ APP_HTML = r"""<!doctype html>
       return settings.devices.find(device => device.source === path || device.path === path) || null;
     }
 
+    const DEFAULT_LIMITS = {min_width: 1280, min_height: 720, min_fps: 24, text: "1280x720 @ 24fps"};
+
+    function limits() {
+      return settings?.limits || DEFAULT_LIMITS;
+    }
+
     function modeOptions(device) {
       if (!device) return [];
+      const MIN_FPS = limits().min_fps;
       const options = [];
       for (const mode of device.modes || []) {
-        const rates = mode.fps_values?.length ? mode.fps_values : [""];
+        if (!mode.meets_floor) continue;
+        const usable = (mode.fps_values || []).filter(rate => rate >= MIN_FPS);
+        const rates = mode.fps_values?.length ? usable : [""];
         for (const fps of rates) {
           options.push({
             key: `${mode.fourcc}|${mode.width}|${mode.height}|${fps}`,
@@ -1623,16 +1757,41 @@ APP_HTML = r"""<!doctype html>
           height: row.querySelector('[data-field="height"]').value,
           fps: row.querySelector('[data-field="fps"]').value,
         });
-        modeSelect.innerHTML = `<option value="">Camera default</option>` + options.map(option => (
-          `<option value="${escapeAttr(option.key)}" ${option.key === current ? "selected" : ""}>${escapeAttr(option.label)}</option>`
-        )).join("");
+        // No "camera default" option on purpose: the driver default can be far
+        // below the dataset floor (the RealSense defaults to 640x480).
+        const hasCurrent = options.some(option => option.key === current);
+        const recommended = device?.recommended || null;
+        const recommendedKey = recommended
+          ? `${recommended.fourcc ?? ""}|${recommended.width}|${recommended.height}|${recommended.fps ?? ""}`
+          : "";
+        const selectedKey = hasCurrent ? current : recommendedKey;
+
+        modeSelect.innerHTML = options.length
+          ? options.map(option => (
+              `<option value="${escapeAttr(option.key)}" ${option.key === selectedKey ? "selected" : ""}>` +
+              `${escapeAttr(option.label)}${option.key === recommendedKey ? " (recommended)" : ""}</option>`
+            )).join("")
+          : `<option value="">No mode meets ${escapeAttr(limits().text)}</option>`;
+
+        if (!hasCurrent && selectedKey) {
+          applyMode(modeFromKey(selectedKey));
+        }
+
         if (!device) {
           summary.textContent = "No device selected";
         } else if (!device.recordable) {
           summary.textContent = `${device.kind}: ${device.warning || "Choose a color camera stream."}`;
         } else {
-          summary.textContent = `${device.kind || "Color camera"}: ${options.length} selectable mode choices`;
+          const note = hasCurrent ? "" : " - snapped to the recommended mode";
+          summary.textContent = `${device.kind || "Color camera"}: ${options.length} modes at or above ${limits().text}${note}`;
         }
+      }
+
+      function applyMode({fourcc, width, height, fps}) {
+        row.querySelector('[data-field="fourcc"]').value = fourcc || "";
+        row.querySelector('[data-field="width"]').value = width || "";
+        row.querySelector('[data-field="height"]').value = height || "";
+        row.querySelector('[data-field="fps"]').value = fps || "";
       }
 
       sourceSelect.addEventListener("change", () => {
@@ -1644,11 +1803,7 @@ APP_HTML = r"""<!doctype html>
       });
 
       modeSelect.addEventListener("change", () => {
-        const {fourcc, width, height, fps} = modeFromKey(modeSelect.value);
-        row.querySelector('[data-field="fourcc"]').value = fourcc || "";
-        row.querySelector('[data-field="width"]').value = width || "";
-        row.querySelector('[data-field="height"]').value = height || "";
-        row.querySelector('[data-field="fps"]').value = fps || "";
+        applyMode(modeFromKey(modeSelect.value));
       });
 
       rebuildModes();
@@ -1660,7 +1815,15 @@ APP_HTML = r"""<!doctype html>
         row.querySelectorAll("[data-field]").forEach(input => camera[input.dataset.field] = input.value);
         const device = deviceByPath(camera.source);
         if (device && !device.recordable) {
-          throw new Error(`${camera.display_name || camera.label} is set to ${device.kind}. Choose a color camera stream.`);
+          throw new Error(`${camera.display_name || camera.label} is set to ${device.kind}. ${device.warning || "Choose a color camera stream."}`);
+        }
+        const {min_width, min_height, min_fps, text} = limits();
+        const name = camera.display_name || camera.label;
+        if (!(Number(camera.width) >= min_width && Number(camera.height) >= min_height)) {
+          throw new Error(`${name}: pick a mode of at least ${text}.`);
+        }
+        if (camera.fps && Number(camera.fps) < min_fps) {
+          throw new Error(`${name}: ${camera.fps}fps is below the ${min_fps}fps minimum.`);
         }
         return camera;
       });

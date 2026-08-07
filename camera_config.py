@@ -13,6 +13,17 @@ SERVER_PORT = 8765
 # Other useful values are "auto", "dshow" for Windows, and "avfoundation" for macOS.
 CAMERA_BACKEND = 'auto'
 
+# Dataset quality floor. Every angle must clear this or recording is refused,
+# and Settings will not offer modes below it.
+MIN_WIDTH = 1280
+MIN_HEIGHT = 720
+MIN_FPS = 24
+
+# Preferred mode. Settings picks the closest match to this that a camera can do.
+PREFERRED_WIDTH = 1920
+PREFERRED_HEIGHT = 1080
+PREFERRED_FPS = 30
+
 # Three physical camera streams.
 # Keep this order as left, middle, right so saved folders stay consistent.
 #
@@ -36,8 +47,8 @@ CAMERAS = [
         "display_name": "Middle Angle",
         "source": "/dev/v4l/by-id/usb-046d_C922_Pro_Stream_Webcam_3E629DDF-video-index0",
         "folder": "middle_angle",
-        "width": 1280,
-        "height": 720,
+        "width": 1920,
+        "height": 1080,
         "fps": 30,
         "fourcc": "MJPG"
     },
@@ -46,16 +57,16 @@ CAMERAS = [
         "display_name": "Right Angle",
         "source": "/dev/v4l/by-id/usb-Intel_R__RealSense_TM__Depth_Camera_435i_Intel_R__RealSense_TM__Depth_Camera_435i_260343060120-video-index0",
         "folder": "right_angle",
-        "width": None,
-        "height": None,
-        "fps": None,
-        "fourcc": None
+        "width": 1920,
+        "height": 1080,
+        "fps": 30,
+        "fourcc": "YUYV"
     }
 ]
 
 # Live preview settings. These affect browser preview only, not recorded video.
 # Use None to stream preview frames at the camera's original captured size.
-PREVIEW_JPEG_WIDTH = None
+PREVIEW_JPEG_WIDTH = 640
 PREVIEW_JPEG_QUALITY = 85
 PREVIEW_FPS = 15
 
