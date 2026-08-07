@@ -1,8 +1,13 @@
 """
 Recording app settings.
 
-Edit this file when the camera nodes or default recording options change.
-The web app also has a Settings page that can save back into this file.
+This file is committed and holds the shared project defaults, including the
+Linux rig's camera nodes. The Settings page does NOT write here -- it writes
+camera_config_local.py, which is gitignored, so every machine keeps its own
+camera mapping without overwriting anyone else's.
+
+Edit this file for defaults that should apply everywhere. Edit (or just save
+from the Settings page) for anything specific to the machine you are on.
 """
 
 # Local browser app address.
@@ -77,3 +82,28 @@ TAKE_DIGITS = 3
 VOCAB_WORKBOOK = 'run-check_วิดีโอ500คำ_ชุดละ10คำ.xlsx'
 VOCAB_CSV = 'vocabulary.csv'
 PROGRESS_CSV = 'recording_progress.csv'
+
+# Repetition splitting (segment_takes.py).
+# Each take holds the same sign performed several times. SEGMENT_ROOT receives
+# one clip per repetition per angle; the original recordings are never touched.
+# DETECT_ANGLE is the camera label the pose detector runs on ("auto" scores
+# every angle and keeps the strongest signal).
+# Absolute path to ffmpeg, used for browser review transcodes and nothing else.
+# Leave empty to find it on PATH. Set it in camera_config_local.py if this
+# machine keeps ffmpeg somewhere PATH does not cover.
+FFMPEG_PATH = ''
+
+SEGMENT_ROOT = 'segments'
+SEGMENT_CSV = 'segments.csv'
+DETECT_ANGLE = 'middle'
+SEGMENT_PRE_ROLL = 1.0
+SEGMENT_TAIL_PAD = 0.5
+
+# Machine-specific overrides, loaded last so they win.
+# camera_config_local.py is gitignored and is what the Settings page writes.
+# Nothing above this line is ever rewritten by the app, so the Linux rig's
+# camera paths survive someone saving settings on a different machine.
+try:
+    from camera_config_local import *  # noqa: F401,F403
+except ImportError:
+    pass

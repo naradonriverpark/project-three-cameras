@@ -16,6 +16,16 @@ recordings/*
 # Browser preview transcodes
 .review_cache/
 
+# Split repetitions: clips stay out of Git, segments.csv stays committed
+segments/
+
+# Pose model bundle, fetched on first run
+.mediapipe_models/
+
+# Machine-specific camera settings, written by the Settings page.
+# Keeps one machine's camera indices from overwriting another's in camera_config.py.
+camera_config_local.py
+
 # Local tooling settings
 .claude/settings.local.json*
 .claude/**/*.tmp.*

@@ -1,2 +1,7 @@
 opencv-python>=4.10.0
 numpy>=2.0.0
+
+# segment_takes.py only. First release with Python 3.12 wheels.
+# Uses the legacy mp.solutions.pose API, which bundles the model in the wheel,
+# so nothing is downloaded at runtime.
+mediapipe>=0.10.14

@@ -8,6 +8,7 @@ Run:
 
 from __future__ import annotations
 
+import errno
 import html
 import json
 import os
@@ -15,12 +16,15 @@ import csv
 import re
 import signal
 import platform
+import shutil
 import subprocess
 import struct
 import sys
 import threading
+import traceback
 import time
 import webbrowser
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from http import HTTPStatus
@@ -40,12 +44,34 @@ except ImportError:
 
 def use_project_venv() -> None:
     venv_dir = Path(__file__).resolve().parent / ".venv"
+    if Path(sys.prefix).resolve() == venv_dir.resolve():
+        return
+    # Only re-run when invoked as a script. For "python -c ..." or "python -m"
+    # sys.argv does not hold a rebuildable command line.
+    if not sys.argv or not Path(sys.argv[0]).is_file():
+        return
+    if os.name == "nt":
+        # Windows keeps the interpreter in Scripts/, and os.execv hands the
+        # console back to the shell straight away, so run the child through
+        # to completion and pass its exit code on instead.
+        venv_python = venv_dir / "Scripts" / "python.exe"
+        if venv_python.exists():
+            raise SystemExit(subprocess.run([str(venv_python), *sys.argv]).returncode)
+        return
     venv_python = venv_dir / "bin" / "python"
-    if venv_python.exists() and Path(sys.prefix).resolve() != venv_dir.resolve():
+    if venv_python.exists():
         os.execv(str(venv_python), [str(venv_python), *sys.argv])
 
 
 use_project_venv()
+
+# Windows only: probing camera indices with CAP_ANY makes OpenCV try every
+# backend, and the Orbbec depth plugin logs "Camera index out of range" for
+# each index with no device behind it. Linux enumerates through V4L2 and never
+# takes that path, so leave its backend priorities untouched.
+# Must be set before cv2 is imported.
+if os.name == "nt":
+    os.environ.setdefault("OPENCV_VIDEOIO_PRIORITY_OBSENSOR", "0")
 
 import cv2
 import numpy as np
@@ -54,6 +80,11 @@ import camera_config as config
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent
+
+# DirectShow cannot be driven from two threads at once: probing camera indices
+# while another thread opens a camera wedges both, and the app stops answering.
+# Everything that creates or releases a VideoCapture takes this first.
+CAMERA_IO_LOCK = threading.Lock()
 
 
 def backend_value(name: str) -> int:
@@ -301,8 +332,10 @@ def sync_progress_csv() -> dict[str, dict[str, str]]:
     vocab_rows = load_vocabulary()
     progress = read_progress_rows()
     library = scan_library(include_progress=False)
+    # Only complete takes count as recorded; a take missing an angle would
+    # otherwise mark the word as needing review when it needs re-recording.
     recorded_take_numbers = {
-        item["slug"]: {str(take["take"]) for take in item["takes"]}
+        item["slug"]: {str(take["take"]) for take in item["takes"] if take.get("complete", True)}
         for item in library
     }
 
@@ -625,18 +658,81 @@ def list_camera_devices() -> list[dict[str, Any]]:
     return devices
 
 
+def resolved_backend() -> int:
+    """Backend to open cameras with, resolving "auto" per platform.
+
+    CAP_ANY makes OpenCV try every backend for every index, which is slow and
+    noisy on Windows and often settles on MSMF. DirectShow is the dependable
+    choice there. Linux and macOS keep whatever backend_value() decides.
+    """
+    if platform.system() == "Windows" and config.CAMERA_BACKEND in {"auto", "", None}:
+        return cv2.CAP_DSHOW
+    return backend_value(config.CAMERA_BACKEND)
+
+
+@contextmanager
+def quiet_opencv() -> Any:
+    """Silence OpenCV while probing: a missing index is expected, not an error."""
+    try:
+        logs = cv2.utils.logging
+        previous = logs.getLogLevel()
+        logs.setLogLevel(logs.LOG_LEVEL_SILENT)
+    except AttributeError:
+        yield
+        return
+    try:
+        yield
+    finally:
+        logs.setLogLevel(previous)
+
+
+def live_camera_sources() -> dict[str, dict[str, Any]]:
+    """Sources currently held open by a worker, with the mode they reported."""
+    with STATE.lock:
+        return {str(worker.camera.get("source")): dict(worker.actual) for worker in STATE.workers}
+
+
 def list_generic_camera_devices(limit: int = 10) -> list[dict[str, Any]]:
+    backend = resolved_backend()
+    live = live_camera_sources()
     devices = []
     for index in range(limit):
-        capture = cv2.VideoCapture(index, backend_value(config.CAMERA_BACKEND))
-        ok = capture.isOpened()
+        source = str(index)
+        if source in live:
+            # Already open by a worker. Probing it would fight the driver for
+            # the device, so report what the worker sees instead.
+            actual = live[source]
+            fps = actual.get("fps") or 0
+            devices.append(
+                {
+                    "path": source,
+                    "source": source,
+                    "name": f"Camera {index} (in use)",
+                    "modes": [{
+                        "fourcc": actual.get("fourcc", ""),
+                        "description": "Currently open",
+                        "width": actual.get("width", 0),
+                        "height": actual.get("height", 0),
+                        "fps_values": [int(fps) if fps > 0 else 30],
+                    }],
+                    "usable": True,
+                    "recordable": True,
+                    "kind": "Camera",
+                    "warning": "",
+                    "stable": False,
+                }
+            )
+            continue
+        with quiet_opencv(), CAMERA_IO_LOCK:
+            capture = cv2.VideoCapture(index, backend)
+            ok = capture.isOpened()
         if ok:
             width = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH))
             height = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
             fps = round(float(capture.get(cv2.CAP_PROP_FPS)), 2)
-            modes = [{"fourcc": "", "description": "Current/default", "width": width, "height": height, "fps_values": [int(fps) if fps else 30]}]
-        else:
-            modes = []
+            # DSHOW reports -1 fps until a frame is read; don't surface that.
+            modes = [{"fourcc": "", "description": "Current/default", "width": width,
+                      "height": height, "fps_values": [int(fps) if fps > 0 else 30]}]
         capture.release()
         if ok:
             devices.append(
@@ -646,6 +742,13 @@ def list_generic_camera_devices(limit: int = 10) -> list[dict[str, Any]]:
                     "name": f"Camera {index}",
                     "modes": modes,
                     "usable": True,
+                    # Without these the Settings page greys out every option and
+                    # refuses to save: it treats a missing flag as "not RGB".
+                    # Off Linux there is no way to tell depth from colour here,
+                    # so anything that opens counts as recordable.
+                    "recordable": True,
+                    "kind": "Camera",
+                    "warning": "",
                     "stable": False,
                 }
             )
@@ -678,17 +781,18 @@ def describe_capture(capture: cv2.VideoCapture) -> dict[str, Any]:
 
 
 def open_capture(camera: dict[str, Any]) -> cv2.VideoCapture:
-    capture = cv2.VideoCapture(normalize_source(str(camera["source"])), backend_value(config.CAMERA_BACKEND))
-    fourcc = fourcc_value(camera.get("fourcc"))
-    if fourcc is not None:
-        capture.set(cv2.CAP_PROP_FOURCC, fourcc)
-    if camera.get("width"):
-        capture.set(cv2.CAP_PROP_FRAME_WIDTH, int(camera["width"]))
-    if camera.get("height"):
-        capture.set(cv2.CAP_PROP_FRAME_HEIGHT, int(camera["height"]))
-    if camera.get("fps"):
-        capture.set(cv2.CAP_PROP_FPS, int(camera["fps"]))
-    return capture
+    with CAMERA_IO_LOCK:
+        capture = cv2.VideoCapture(normalize_source(str(camera["source"])), resolved_backend())
+        fourcc = fourcc_value(camera.get("fourcc"))
+        if fourcc is not None:
+            capture.set(cv2.CAP_PROP_FOURCC, fourcc)
+        if camera.get("width"):
+            capture.set(cv2.CAP_PROP_FRAME_WIDTH, int(camera["width"]))
+        if camera.get("height"):
+            capture.set(cv2.CAP_PROP_FRAME_HEIGHT, int(camera["height"]))
+        if camera.get("fps"):
+            capture.set(cv2.CAP_PROP_FPS, int(camera["fps"]))
+        return capture
 
 
 def numeric_or_none(value: Any) -> int | None:
@@ -703,6 +807,22 @@ def string_or_none(value: Any) -> str | None:
     return text if text else None
 
 
+DEVICE_CACHE: list[dict[str, Any]] = []
+
+
+def known_devices() -> list[dict[str, Any]]:
+    """Device list, skipping the scan while cameras are being reopened.
+
+    A scan started mid-reopen would queue behind every camera open and leave
+    the browser waiting long enough to give up on the request.
+    """
+    global DEVICE_CACHE
+    if STATE.reopening and DEVICE_CACHE:
+        return DEVICE_CACHE
+    DEVICE_CACHE = list_camera_devices()
+    return DEVICE_CACHE
+
+
 def current_settings() -> dict[str, Any]:
     return {
         "backend": config.CAMERA_BACKEND,
@@ -714,7 +834,7 @@ def current_settings() -> dict[str, Any]:
         "preview_jpeg_quality": config.PREVIEW_JPEG_QUALITY,
         "preview_fps": config.PREVIEW_FPS,
         "cameras": config.CAMERAS,
-        "devices": list_camera_devices(),
+        "devices": known_devices(),
         "vocabulary_count": len(load_vocabulary()),
     }
 
@@ -749,20 +869,28 @@ def apply_settings(payload: dict[str, Any]) -> None:
     write_config_file()
 
 
+def local_config_path() -> Path:
+    return PROJECT_ROOT / "camera_config_local.py"
+
+
 def write_config_file() -> None:
-    config_path = PROJECT_ROOT / "camera_config.py"
+    """Write machine-specific settings to camera_config_local.py.
+
+    camera_config.py is committed and carries the Linux rig's camera paths, so
+    the Settings page must never rewrite it -- one person saving settings on a
+    laptop would otherwise break everyone else's camera mapping. Only the keys
+    apply_settings() touches go here; camera_config.py keeps everything else
+    and is imported first, so these names simply win.
+    """
     camera_text = json.dumps(config.CAMERAS, indent=4)
     camera_text = camera_text.replace("null", "None")
     content = f'''"""
-Recording app settings.
+Machine-specific recording settings.
 
-Edit this file when the camera nodes or default recording options change.
-The web app also has a Settings page that can save back into this file.
+Written by the Settings page. This file is gitignored: it holds what is
+particular to THIS computer and overrides the matching names in
+camera_config.py. Delete it to fall back to the committed defaults.
 """
-
-# Local browser app address.
-SERVER_HOST = {config.SERVER_HOST!r}
-SERVER_PORT = {config.SERVER_PORT!r}
 
 # OpenCV backend. Linux usually uses "v4l2".
 # Other useful values are "auto", "dshow" for Windows, and "avfoundation" for macOS.
@@ -794,15 +922,8 @@ OUTPUT_ROOT = {config.OUTPUT_ROOT!r}
 VIDEO_EXTENSION = {config.VIDEO_EXTENSION!r}
 VIDEO_CODEC = {config.VIDEO_CODEC!r}
 TAKE_DIGITS = {config.TAKE_DIGITS!r}
-
-# Vocabulary/progress tracking.
-# vocabulary.csv is generated from the workbook and should be committed.
-# recording_progress.csv is also safe to commit; recordings/ stays ignored.
-VOCAB_WORKBOOK = {getattr(config, "VOCAB_WORKBOOK", "run-check_วิดีโอ500คำ_ชุดละ10คำ.xlsx")!r}
-VOCAB_CSV = {getattr(config, "VOCAB_CSV", "vocabulary.csv")!r}
-PROGRESS_CSV = {getattr(config, "PROGRESS_CSV", "recording_progress.csv")!r}
 '''
-    config_path.write_text(content, encoding="utf-8")
+    local_config_path().write_text(content, encoding="utf-8")
 
 
 def placeholder_jpeg(message: str) -> bytes:
@@ -954,7 +1075,8 @@ class CameraWorker:
         if self.thread is not None:
             self.thread.join(timeout=1.5)
         self.stop_recording()
-        self.capture.release()
+        with CAMERA_IO_LOCK:
+            self.capture.release()
 
 
 class RecorderState:
@@ -1070,6 +1192,15 @@ class RecorderState:
         except Exception:
             for worker in workers:
                 worker.stop_recording()
+            # Cameras are opened left, middle, right. If a later one fails the
+            # earlier VideoWriters have already created their files, and leaving
+            # them behind burns a take number and shows up in Review as a take
+            # with only one angle. They hold no frames, so drop them.
+            for path in created_paths:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
             raise
 
         with self.lock:
@@ -1683,8 +1814,14 @@ APP_HTML = r"""<!doctype html>
       try {
         button.disabled = true;
         label.textContent = "Saving settings...";
-        const payload = await postJson("/api/settings", collectSettings());
+        const submitted = collectSettings();
+        const payload = await postJson("/api/settings", submitted);
         label.textContent = payload.reopening ? "Saved. Reopening cameras..." : "Saved.";
+        // Update in place rather than re-fetching /api/settings: that endpoint
+        // rescans camera devices, which would collide with the reopen that has
+        // just started. renderCameras only needs the new sources to rebuild the
+        // preview <img> tags.
+        if (settings) settings.cameras = submitted.cameras;
         await refreshStatus();
       } catch (error) {
         label.textContent = error.message;
@@ -1827,7 +1964,11 @@ APP_HTML = r"""<!doctype html>
 
     function updateTakeSelect() {
       const vocab = library.find(item => item.slug === selectedWord);
-      takeSelect.innerHTML = vocab ? vocab.takes.map(take => `<option value="${take.take}">take ${String(take.take).padStart(3, "0")}</option>`).join("") : "";
+      takeSelect.innerHTML = vocab ? vocab.takes.map(take => {
+        const name = `take ${String(take.take).padStart(3, "0")}`;
+        const note = take.complete === false ? ` - incomplete, ${take.angles}/${take.expected_angles} angles` : "";
+        return `<option value="${take.take}">${escapeAttr(name + note)}</option>`;
+      }).join("") : "";
     }
 
     function selectedTake() {
@@ -1844,7 +1985,10 @@ APP_HTML = r"""<!doctype html>
     }
 
     function renderReview(autoplay = false) {
-      unloadReviewVideos();
+      // Must clear, not just unload: this function appends a fresh <section>
+      // per angle, so leaving the old ones in place grows the page on every
+      // word or take change.
+      unloadReviewVideos(true);
       const vocab = library.find(item => item.slug === selectedWord);
       const take = selectedTake();
       reviewControls.classList.toggle("hidden", !take || take.files.length === 0);
@@ -1858,12 +2002,31 @@ APP_HTML = r"""<!doctype html>
         reviewStatus.textContent = vocab ? statusLabel(vocab.status) : "";
         return;
       }
-      reviewStatus.textContent = `${vocab?.word || selectedWord} · take ${String(take.take).padStart(3, "0")} · ${statusLabel(vocab?.status)}${vocab?.accepted_take ? ` · accepted take ${String(vocab.accepted_take).padStart(3, "0")}` : ""}`;
+      const incomplete = take.complete === false
+        ? ` · INCOMPLETE: only ${take.angles} of ${take.expected_angles} angles were saved, re-record or delete this take`
+        : "";
+      reviewStatus.textContent = `${vocab?.word || selectedWord} · take ${String(take.take).padStart(3, "0")} · ${statusLabel(vocab?.status)}${vocab?.accepted_take ? ` · accepted take ${String(vocab.accepted_take).padStart(3, "0")}` : ""}${incomplete}`;
       for (const file of take.files) {
         const wrap = document.createElement("section");
         wrap.className = "camera";
-        wrap.innerHTML = `<div class="video-title">${file.label || file.name}</div><video controls muted playsinline preload="metadata" src="${file.url}"></video>`;
+        wrap.innerHTML = `<div class="video-title">${escapeAttr(file.label || file.name)}</div><video controls muted playsinline preload="metadata" src="${file.url}"></video>`;
         reviewVideos.append(wrap);
+        // A failed transcode only shows up as a dead player, and the server
+        // cannot log to the console from a request thread, so ask the endpoint
+        // what went wrong and put the answer next to the video.
+        wrap.querySelector("video").addEventListener("error", async () => {
+          let message = "could not load this video";
+          try {
+            const response = await fetch(file.url);
+            if (!response.ok) {
+              const payload = await response.json().catch(() => null);
+              if (payload && payload.error) message = payload.error;
+            }
+          } catch (_) {}
+          const title = wrap.querySelector(".video-title");
+          title.style.color = "var(--danger)";
+          title.textContent = `${file.label || file.name} - ${message}`;
+        });
       }
       if (autoplay) setTimeout(() => playAllVideos(), 300);
     }
@@ -1989,7 +2152,14 @@ def scan_library(include_progress: bool = True) -> list[dict[str, Any]]:
                 "accepted_take": row.get("accepted_take", ""),
                 "rejected_takes": row.get("rejected_takes", ""),
                 "takes": [
-                    {"take": take, "files": sorted(files, key=lambda item: (item["order"], item["label"]))}
+                    {
+                        "take": take,
+                        "files": sorted(files, key=lambda item: (item["order"], item["label"])),
+                        # A take missing an angle cannot be reviewed or used.
+                        "angles": len(files),
+                        "expected_angles": len(config.CAMERAS),
+                        "complete": len(files) >= len(config.CAMERAS),
+                    }
                     for take, files in sorted(takes.items())
                 ],
             }
@@ -2024,6 +2194,36 @@ def safe_recording_path(raw_relative: str) -> Path | None:
     return path
 
 
+def ffmpeg_binary() -> str:
+    """Locate ffmpeg for review transcodes.
+
+    PATH is the usual answer, but a fresh `winget install` on Windows only
+    updates PATH for newly opened shells, so an app started from the same
+    terminal will not see it. Look in winget's install root before giving up.
+    """
+    configured = str(getattr(config, "FFMPEG_PATH", "") or "").strip()
+    if configured:
+        return configured
+
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+
+    if os.name == "nt":
+        local = os.environ.get("LOCALAPPDATA", "")
+        if local:
+            packages = Path(local) / "Microsoft" / "WinGet" / "Packages"
+            for candidate in sorted(packages.glob("*FFmpeg*/**/bin/ffmpeg.exe")):
+                return str(candidate)
+
+    raise RuntimeError(
+        "ffmpeg was not found. Install it (Windows: winget install Gyan.FFmpeg, "
+        "Linux: apt install ffmpeg), then restart this app from a NEW terminal so "
+        "it picks up the updated PATH. You can also set FFMPEG_PATH in "
+        "camera_config_local.py to the full path of ffmpeg."
+    )
+
+
 def review_proxy_path(source: Path) -> Path:
     rel = source.relative_to(output_root())
     return review_cache_root() / rel.with_suffix(".h264.mp4")
@@ -2037,7 +2237,7 @@ def ensure_review_proxy(source: Path) -> Path:
     proxy.parent.mkdir(parents=True, exist_ok=True)
     temp = proxy.with_suffix(".tmp.mp4")
     command = [
-        "ffmpeg",
+        ffmpeg_binary(),
         "-y",
         "-hide_banner",
         "-loglevel",
@@ -2159,7 +2359,6 @@ class RecorderHandler(BaseHTTPRequestHandler):
     def handle_stream(self, query: str) -> None:
         params = parse_qs(query)
         label = params.get("label", [""])[0]
-        worker = STATE.worker_by_label(label)
 
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
@@ -2168,8 +2367,12 @@ class RecorderHandler(BaseHTTPRequestHandler):
 
         frame_interval = 1.0 / max(int(config.PREVIEW_FPS), 1)
         while True:
+            # Look the worker up every frame. Saving settings replaces every
+            # CameraWorker, so a stream that resolved one at connect time would
+            # keep showing a dead camera for as long as the page stayed open.
+            worker = STATE.worker_by_label(label)
             if worker is None:
-                data = placeholder_jpeg("Camera not open")
+                data = placeholder_jpeg("Reopening cameras..." if STATE.reopening else "Camera not open")
             else:
                 frame = worker.latest_frame()
                 data = placeholder_jpeg("Waiting for frame") if frame is None else self.encode_preview(frame)
@@ -2179,7 +2382,9 @@ class RecorderHandler(BaseHTTPRequestHandler):
                 self.wfile.write(f"Content-Length: {len(data)}\r\n\r\n".encode("ascii"))
                 self.wfile.write(data)
                 self.wfile.write(b"\r\n")
-            except (BrokenPipeError, ConnectionResetError):
+            except ConnectionError:
+                # Covers BrokenPipe/ConnectionReset plus ConnectionAborted,
+                # which is what Windows raises when a preview tab closes.
                 break
             time.sleep(frame_interval)
 
@@ -2201,9 +2406,21 @@ class RecorderHandler(BaseHTTPRequestHandler):
             self.send_json({"ok": False, "error": "Media not found"}, HTTPStatus.NOT_FOUND)
             return
         try:
-            self.send_video_file(ensure_review_proxy(source))
+            proxy = ensure_review_proxy(source)
         except Exception as exc:
-            self.send_json({"ok": False, "error": f"Could not prepare review video: {exc}"}, HTTPStatus.INTERNAL_SERVER_ERROR)
+            # Print the traceback: the message alone ("cannot find the file
+            # specified") does not say which file, and this runs in a handler
+            # thread where the failure is otherwise invisible.
+            traceback.print_exc()
+            self.send_json(
+                {"ok": False, "error": f"Could not prepare review video: {exc}"},
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+            )
+            return
+        try:
+            self.send_video_file(proxy)
+        except ConnectionError:
+            pass
 
     def send_video_file(self, path: Path) -> None:
         file_size = path.stat().st_size
@@ -2239,7 +2456,9 @@ class RecorderHandler(BaseHTTPRequestHandler):
                     break
                 try:
                     self.wfile.write(chunk)
-                except (BrokenPipeError, ConnectionResetError):
+                except ConnectionError:
+                    # Windows raises ConnectionAborted when the player seeks
+                    # away or the tab closes mid-download.
                     break
                 remaining -= len(chunk)
 
@@ -2273,7 +2492,14 @@ def make_server() -> ThreadingHTTPServer:
         try:
             return ThreadingHTTPServer((config.SERVER_HOST, port), RecorderHandler)
         except OSError as exc:
-            if exc.errno != 98:
+            # Hardcoding 98 only worked on Linux; Windows reports 10048 for a
+            # busy port and 10013 for one the system has reserved. On Linux
+            # EACCES means a privileged port, which retrying cannot fix, so
+            # keep the original behaviour of raising there.
+            retryable = {errno.EADDRINUSE}
+            if os.name == "nt":
+                retryable.add(errno.EACCES)
+            if exc.errno not in retryable:
                 raise
     raise RuntimeError(f"No free port found from {preferred_port} to {preferred_port + 19}.")
 

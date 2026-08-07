@@ -25,7 +25,13 @@ and updates `recording_progress.csv`.
 
 `Settings` lets you change camera source, output folder, width, height, FPS, and
 FourCC for each camera by selecting detected devices and supported camera modes.
-Settings are saved back into `camera_config.py`.
+
+Saving writes `camera_config_local.py`, which is ignored by Git. That file holds
+whatever is specific to the machine you are on and overrides the matching names
+in `camera_config.py`. The committed `camera_config.py` keeps the shared defaults
+and the Linux rig's `/dev/v4l/by-id/...` paths, so saving settings on a laptop
+never breaks anyone else's camera mapping. Delete the local file to fall back to
+the committed defaults.
 
 ## Output
 
@@ -38,6 +44,44 @@ recordings/vocab_g1_id0341/right_angle/vocab_g1_id0341_right_angle_take_001.mp4
 ```
 
 Recording the same vocab again automatically uses the next take number.
+
+## Splitting Takes Into Repetitions
+
+Each take holds the same sign performed three times. `segment_takes.py` finds the
+boundaries and cuts one clip per repetition, per angle:
+
+```bash
+python segment_takes.py --detect-only --contact-sheet   # propose cuts, cut nothing
+python segment_takes.py                                 # detect and cut
+```
+
+Detection runs MediaPipe Pose on one angle only (`DETECT_ANGLE`, default
+`middle`) and measures how far the higher wrist sits above the shoulder line, in
+shoulder widths. The shoulder line is the reference rather than the hips because
+a seated upper-body framing usually puts the hips outside the picture. Rest and
+peak are calibrated per clip, so no fixed threshold has to transfer between
+signers or camera setups.
+
+The three angles are frame aligned by construction -- the recorder gives every
+camera the same start timestamp -- so boundaries found on one angle are applied
+to all three by frame index. Each cut starts `SEGMENT_PRE_ROLL` seconds before
+the hands rise and ends `SEGMENT_TAIL_PAD` seconds after they drop.
+
+Output goes to `segments/`, named by word rather than ID so files are usable
+without a lookup. Originals are never modified:
+
+```text
+segments/ศ_VOCAB_G1_ID0341/left_angle/ศ_VOCAB_G1_ID0341_left_angle_take_001_rep_01.mp4
+segments/ศ_VOCAB_G1_ID0341/take_001.segments.json
+```
+
+Only the accepted take is processed; pass `--all-takes` for the rest. Anything
+that does not resolve to exactly three repetitions is marked `needs_manual` and
+left for you: edit the frame numbers in the JSON and re-run with `--from-json`
+to re-cut without re-detecting. `--contact-sheet` writes a thumbnail strip at
+every boundary so cuts can be checked without opening the videos.
+
+Needs `ffmpeg` on PATH. The pose model is fetched once into `.mediapipe_models/`.
 
 ## Camera Modes
 
