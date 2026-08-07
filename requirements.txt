@@ -1,4 +1,7 @@
-opencv-python>=4.10.0
+# MediaPipe depends on opencv-contrib-python, which already contains the main
+# cv2 modules. Installing opencv-python beside it is unsupported because both
+# packages write the same cv2 namespace.
+opencv-contrib-python>=4.10.0
 numpy>=2.0.0
 
 # segment_takes.py only. First release with Python 3.12 wheels.

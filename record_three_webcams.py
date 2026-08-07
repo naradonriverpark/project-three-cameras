@@ -101,18 +101,31 @@ def backend_value(name: str) -> int:
     return cv2.CAP_ANY
 
 
-def normalize_source(source: str) -> int | str:
+def normalize_source(source: str, backend: int | None = None) -> int | str:
+    """Resolve a stored camera source to something VideoCapture accepts.
+
+    The backend matters: Media Foundation and DirectShow number the same
+    cameras differently, so an index is only meaningful against the backend it
+    was looked up for. Pass the backend the caller is about to open with;
+    omitting it falls back to the global setting.
+    """
     if source.isdigit():
         return int(source)
+    if backend is None:
+        backend = resolved_backend()
     if os.name == "nt":
         # DirectShow renumbers every camera whenever one is replugged, which
         # silently swaps left/right in the dataset. Cameras are therefore
         # stored by device name and resolved to today's index here -- the
         # Windows counterpart of Linux's /dev/v4l/by-id paths.
-        if resolved_backend() == cv2.CAP_MSMF:
+        if backend == cv2.CAP_MSMF:
             index = msmf_index_for(source)
             if index is not None:
                 return index
+            # DirectShow and Media Foundation enumerate cameras differently.
+            # Returning a DirectShow index here could silently open the wrong
+            # physical camera through MSMF, so leave this name unresolved.
+            return source
         for index, device in enumerate(dshow_devices()):
             if source in (device["name"], device["alt"]):
                 return index
@@ -1170,6 +1183,82 @@ def collapse_dshow_modes(modes: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 MSMF_INDEX_CACHE: dict[str, int | None] = {}
 MSMF_PROBE_LIMIT = 10  # same ceiling list_generic_camera_devices() uses
+MSMF_PROBE_TIMEOUT_SECONDS = 10.0
+MSMF_PROBE_ATTEMPTS = 2
+MSMF_INDEX_SCAN_COMPLETE = False
+
+
+def probe_msmf_index(index: int) -> tuple[int, int] | None:
+    """Fingerprint one MSMF index in a disposable, time-bounded process.
+
+    Some Windows camera drivers never return from VideoCapture(..., CAP_MSMF).
+    A Python thread cannot interrupt that native call, so probing in this
+    process would freeze the recorder before its web server starts. A child
+    process gives the parent something it can terminate after a fixed timeout.
+    """
+    command = [sys.executable, str(Path(__file__).resolve()), "--probe-msmf-index", str(index)]
+    for attempt in range(1, MSMF_PROBE_ATTEMPTS + 1):
+        try:
+            result = subprocess.run(
+                command,
+                capture_output=True,
+                text=True,
+                timeout=MSMF_PROBE_TIMEOUT_SECONDS,
+            )
+        except subprocess.TimeoutExpired:
+            if attempt < MSMF_PROBE_ATTEMPTS:
+                print(
+                    f"MSMF camera index {index} timed out; retrying "
+                    f"({attempt + 1}/{MSMF_PROBE_ATTEMPTS})...",
+                    flush=True,
+                )
+                continue
+            print(
+                f"MSMF camera index {index} did not respond within "
+                f"{MSMF_PROBE_TIMEOUT_SECONDS:g}s; skipping it.",
+                flush=True,
+            )
+            return None
+        except OSError as exc:
+            print(f"Could not probe MSMF camera index {index}: {exc}", flush=True)
+            return None
+        break
+
+    if result.returncode != 0:
+        return None
+    try:
+        payload = json.loads(result.stdout.strip().splitlines()[-1])
+        if not payload.get("opened"):
+            return None
+        return int(payload["width"]), int(payload["height"])
+    except (IndexError, KeyError, TypeError, ValueError, json.JSONDecodeError):
+        return None
+
+
+def msmf_probe_process(index: int) -> int:
+    """Child-process entry point used only by probe_msmf_index()."""
+    with quiet_opencv():
+        capture = cv2.VideoCapture(index, cv2.CAP_MSMF)
+        if not capture.isOpened():
+            capture.release()
+            print(json.dumps({"opened": False}), flush=True)
+            return 0
+        try:
+            capture.set(cv2.CAP_PROP_FRAME_WIDTH, 99999)
+            capture.set(cv2.CAP_PROP_FRAME_HEIGHT, 99999)
+            print(
+                json.dumps(
+                    {
+                        "opened": True,
+                        "width": int(capture.get(cv2.CAP_PROP_FRAME_WIDTH)),
+                        "height": int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT)),
+                    }
+                ),
+                flush=True,
+            )
+            return 0
+        finally:
+            capture.release()
 
 
 def msmf_index_for(name: str) -> int | None:
@@ -1188,11 +1277,21 @@ def msmf_index_for(name: str) -> int | None:
     left/right on the next replug. Returns None when the fingerprint is
     ambiguous or nothing matches, and the caller falls back to the name.
     """
-    if name in MSMF_INDEX_CACHE:
-        return MSMF_INDEX_CACHE[name]
+    global MSMF_INDEX_SCAN_COMPLETE
+    if name in MSMF_INDEX_CACHE or MSMF_INDEX_SCAN_COMPLETE:
+        return MSMF_INDEX_CACHE.get(name)
 
     sizes: dict[tuple[int, int], list[str]] = {}
-    for device_name in dshow_device_names():
+    device_names = dshow_device_names()
+    target_names = {
+        str(camera.get("source"))
+        for camera in config.CAMERAS
+        if camera_backend(camera) == cv2.CAP_MSMF
+        and not str(camera.get("source", "")).isdigit()
+    }
+    for device_name in device_names:
+        if target_names and device_name not in target_names:
+            continue
         modes = dshow_modes(device_name)
         if not modes:
             continue
@@ -1200,24 +1299,34 @@ def msmf_index_for(name: str) -> int | None:
         sizes.setdefault(biggest, []).append(device_name)
 
     with CAMERA_IO_LOCK:
-        for index in range(MSMF_PROBE_LIMIT):
-            with quiet_opencv():
-                capture = cv2.VideoCapture(index, cv2.CAP_MSMF)
-                if not capture.isOpened():
-                    capture.release()
-                    continue
-                capture.set(cv2.CAP_PROP_FRAME_WIDTH, 99999)
-                capture.set(cv2.CAP_PROP_FRAME_HEIGHT, 99999)
-                fingerprint = (int(capture.get(cv2.CAP_PROP_FRAME_WIDTH)),
-                               int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT)))
-                capture.release()
+        # MSMF may order the devices differently, but it cannot need more slots
+        # than the number of video interfaces DirectShow just reported. Avoid
+        # spending several seconds opening guaranteed-empty indexes 5..9 on a
+        # five-device machine.
+        probe_count = min(MSMF_PROBE_LIMIT, len(device_names))
+        for index in range(probe_count):
+            print(f"Probing MSMF camera index {index + 1}/{probe_count}...", flush=True)
+            fingerprint = probe_msmf_index(index)
+            if fingerprint is None:
+                continue
             # Only a fingerprint unique to one camera can be trusted.
             matches = sizes.get(fingerprint, [])
             if len(matches) == 1:
                 MSMF_INDEX_CACHE.setdefault(matches[0], index)
+            resolved_targets = {
+                target
+                for target in target_names
+                if MSMF_INDEX_CACHE.get(target) is not None
+            }
+            if target_names and resolved_targets == target_names:
+                break
 
-    MSMF_INDEX_CACHE.setdefault(name, None)
-    return MSMF_INDEX_CACHE[name]
+    # Cache misses too. Otherwise an ambiguous or unresponsive camera repeats
+    # the entire ten-index scan for every configured camera name.
+    for device_name in device_names:
+        MSMF_INDEX_CACHE.setdefault(device_name, None)
+    MSMF_INDEX_SCAN_COMPLETE = True
+    return MSMF_INDEX_CACHE.get(name)
 
 
 def list_dshow_camera_devices() -> list[dict[str, Any]]:
@@ -1261,16 +1370,40 @@ def list_dshow_camera_devices() -> list[dict[str, Any]]:
     return devices
 
 
-def resolved_backend() -> int:
-    """Backend to open cameras with, resolving "auto" per platform.
+def resolve_backend_name(name: str | None) -> int:
+    """Turn a backend name into a CAP_* constant, resolving "auto" per platform.
 
     CAP_ANY makes OpenCV try every backend for every index, which is slow and
     noisy on Windows and often settles on MSMF. DirectShow is the dependable
     choice there. Linux and macOS keep whatever backend_value() decides.
     """
-    if platform.system() == "Windows" and config.CAMERA_BACKEND in {"auto", "", None}:
+    if platform.system() == "Windows" and name in {"auto", "", None}:
         return cv2.CAP_DSHOW
-    return backend_value(config.CAMERA_BACKEND)
+    return backend_value(name)
+
+
+def resolved_backend() -> int:
+    """The machine-wide backend, used by anything not tied to one camera."""
+    return resolve_backend_name(config.CAMERA_BACKEND)
+
+
+def camera_backend(camera: dict[str, Any]) -> int:
+    """Backend for one camera, falling back to the machine-wide setting.
+
+    Windows serves the same hardware through two capture stacks that disagree
+    about both which devices exist and how fast they run, and no single choice
+    suits every camera: Media Foundation is dramatically quicker on
+    bandwidth-limited webcams, while some devices only ever present a working
+    filter to DirectShow. Pinning the backend per camera means one awkward
+    device no longer decides how the other two are opened.
+
+    An empty or missing value means "follow the machine-wide setting", so
+    cameras saved before this existed keep behaving exactly as they did.
+    """
+    name = camera.get("backend")
+    if name is None or str(name).strip().lower() in {"", "default"}:
+        return resolved_backend()
+    return resolve_backend_name(str(name).strip().lower())
 
 
 @contextmanager
@@ -1401,11 +1534,34 @@ def describe_capture(capture: cv2.VideoCapture) -> dict[str, Any]:
 
 def open_capture(camera: dict[str, Any]) -> cv2.VideoCapture:
     source = str(camera["source"])
-    resolved = normalize_source(source)
+    backend = camera_backend(camera)
+    # Resolve against the same backend we are about to open with: the two
+    # Windows stacks number cameras differently, so an index looked up for one
+    # points at the wrong device in the other.
+    resolved = normalize_source(source, backend)
     if os.name == "nt" and isinstance(resolved, str) and not source.isdigit():
-        raise RuntimeError(f"'{source}' is not connected")
+        if backend == cv2.CAP_MSMF:
+            msmf_error = RuntimeError(
+                f"could not resolve '{source}' to a responsive MSMF camera; "
+                "this device may need the dshow backend"
+            )
+            # MSMF can leave a USB camera temporarily wedged after a process
+            # restart. The same named device is still valid through DirectShow,
+            # and mixing backends is supported by this rig, so recover that one
+            # camera instead of making the whole set incomplete.
+            fallback = normalize_source(source, cv2.CAP_DSHOW)
+            if isinstance(fallback, str):
+                raise msmf_error
+            backend = cv2.CAP_DSHOW
+            resolved = fallback
+            print(
+                f"{camera['display_name']}: MSMF did not respond; falling back to dshow.",
+                flush=True,
+            )
+        else:
+            raise RuntimeError(f"'{source}' is not connected")
     with CAMERA_IO_LOCK:
-        capture = cv2.VideoCapture(resolved, resolved_backend())
+        capture = cv2.VideoCapture(resolved, backend)
         if not capture.isOpened():
             # Never configure a handle that did not open. Media Foundation can
             # block forever inside capture.set() on a device another process
@@ -1446,7 +1602,7 @@ def known_devices() -> list[dict[str, Any]]:
     the browser waiting long enough to give up on the request.
     """
     global DEVICE_CACHE
-    if STATE.reopening and DEVICE_CACHE:
+    if STATE.reopening:
         return DEVICE_CACHE
     DEVICE_CACHE = list_camera_devices()
     return DEVICE_CACHE
@@ -1475,6 +1631,55 @@ def current_settings() -> dict[str, Any]:
     }
 
 
+def changed_camera_labels(
+    old_cameras: list[dict[str, Any]],
+    new_cameras: list[dict[str, Any]],
+    old_backend: str,
+    new_backend: str,
+) -> tuple[set[str], bool]:
+    """Return cameras whose capture handles must be replaced.
+
+    Settings submits all three rows, but changing one row must not disturb the
+    other two live workers. The second return value says whether a machine-wide
+    backend change requires a fresh identity scan. Per-camera source/backend
+    changes use the cache built at startup; an explicit Reopen Cameras refreshes
+    it.
+    """
+    capture_fields = ("source", "width", "height", "fps", "fourcc", "backend")
+    changed: set[str] = set()
+    global_backend_changed = str(old_backend).strip().lower() != str(new_backend).strip().lower()
+    refresh_devices = global_backend_changed
+    count = max(len(old_cameras), len(new_cameras))
+    for index in range(count):
+        old = old_cameras[index] if index < len(old_cameras) else {}
+        new = new_cameras[index] if index < len(new_cameras) else {}
+        old_label = str(old.get("label") or f"camera_{index + 1}").strip()
+        new_label = str(new.get("label") or f"camera_{index + 1}").strip()
+        if old_label != new_label:
+            changed.update({old_label, new_label})
+        old_signature = tuple(old.get(field) for field in capture_fields)
+        new_signature = tuple(new.get(field) for field in capture_fields)
+        if old_signature != new_signature:
+            changed.add(new_label)
+        # A per-camera source/backend change still reopens only that camera.
+        # The startup identity cache already contains the selected devices;
+        # doing a full MSMF scan here would disturb the untouched workers.
+        source_changed = old.get("source") != new.get("source")
+        backend_changed = old.get("backend") != new.get("backend")
+        if source_changed or backend_changed:
+            source = str(new.get("source", ""))
+            needs_msmf_identity = (
+                camera_backend(new) == cv2.CAP_MSMF
+                and not source.isdigit()
+                and source not in MSMF_INDEX_CACHE
+            )
+            refresh_devices = refresh_devices or needs_msmf_identity
+    if global_backend_changed:
+        changed.update(str(camera.get("label") or f"camera_{index + 1}").strip()
+                       for index, camera in enumerate(new_cameras))
+    return changed, refresh_devices
+
+
 def apply_settings(payload: dict[str, Any]) -> list[str]:
     config.CAMERA_BACKEND = str(payload.get("backend", config.CAMERA_BACKEND)).strip() or "v4l2"
     config.OUTPUT_ROOT = str(payload.get("output_root", config.OUTPUT_ROOT)).strip() or "recordings"
@@ -1497,6 +1702,9 @@ def apply_settings(payload: dict[str, Any]) -> list[str]:
                 "height": numeric_or_none(camera.get("height", "")),
                 "fps": numeric_or_none(camera.get("fps", "")),
                 "fourcc": string_or_none(camera.get("fourcc", "")),
+                # None means "follow CAMERA_BACKEND", which is what every
+                # camera did before this was selectable.
+                "backend": string_or_none(camera.get("backend", "")),
             }
         )
     if len(cameras) != 3:
@@ -1541,6 +1749,7 @@ camera_config.py. Delete it to fall back to the committed defaults.
 
 # OpenCV backend. Linux usually uses "v4l2".
 # Other useful values are "auto", "dshow" for Windows, and "avfoundation" for macOS.
+# This is the machine-wide default; a camera below can override it.
 CAMERA_BACKEND = {config.CAMERA_BACKEND!r}
 
 # The dataset quality floor (MIN_*/PREFERRED_*) is deliberately not written
@@ -1556,6 +1765,11 @@ CAMERA_BACKEND = {config.CAMERA_BACKEND!r}
 # - use numbers like 1280, 720, 30, 60 when you want a specific mode
 # - use None when you want OpenCV/the camera to keep its default
 # - fourcc options commonly include "MJPG", "YUYV", or None
+#
+# backend overrides CAMERA_BACKEND for that one camera. None follows the
+# machine-wide setting, which is what you want unless a camera misbehaves on
+# it -- the two Windows stacks differ in both which devices they expose and
+# how fast they run them, so one camera sometimes needs the other one.
 CAMERAS = {camera_text}
 
 # Live preview settings. These affect browser preview only, not recorded video.
@@ -1801,19 +2015,42 @@ class RecorderState:
             self.reopening = True
             self.errors = ["Reopening cameras..."]
 
-    def reopen_cameras(self, already_marked: bool = False) -> None:
+    def reopen_cameras(
+        self,
+        already_marked: bool = False,
+        changed_labels: set[str] | None = None,
+        refresh_devices: bool = False,
+    ) -> None:
+        global MSMF_INDEX_SCAN_COMPLETE
         if not already_marked:
             self.begin_reopen()
         with self.reopen_lock:
             errors = []
             workers = []
             try:
-                self.close_cameras()
-                if os.name == "nt":
+                with self.lock:
+                    current_workers = list(self.workers)
+                all_labels = {str(camera.get("label")) for camera in config.CAMERAS}
+                if changed_labels is None:
+                    changed = all_labels | {worker.camera["label"] for worker in current_workers}
+                else:
+                    changed = set(changed_labels)
+                closing = [worker for worker in current_workers if worker.camera["label"] in changed]
+                workers = [worker for worker in current_workers if worker.camera["label"] not in changed]
+                with self.lock:
+                    self.workers = workers
+                for worker in closing:
+                    worker.close()
+
+                if os.name == "nt" and refresh_devices:
                     # Re-read the device list once so name lookups reflect any
-                    # camera that was plugged or unplugged since the last open.
+                    # camera that was plugged or unplugged since the last scan.
+                    MSMF_INDEX_CACHE.clear()
+                    MSMF_INDEX_SCAN_COMPLETE = False
                     dshow_device_names(refresh=True)
                 for camera in config.CAMERAS:
+                    if camera["label"] not in changed:
+                        continue
                     try:
                         capture = open_capture(camera)
                         if not capture.isOpened():
@@ -1835,6 +2072,14 @@ class RecorderState:
                         )
                     except Exception as exc:
                         errors.append(f"{camera['display_name']} ({camera['source']}): {exc}")
+                # Keep the canonical left/middle/right order even when only a
+                # middle or right worker was replaced and appended above.
+                by_label = {worker.camera["label"]: worker for worker in workers}
+                workers = [
+                    by_label[camera["label"]]
+                    for camera in config.CAMERAS
+                    if camera["label"] in by_label
+                ]
                 for worker in workers:
                     worker.start()
                 with self.lock:
@@ -1844,15 +2089,26 @@ class RecorderState:
                 with self.lock:
                     self.reopening = False
 
-    def reopen_cameras_background(self) -> None:
+    def reopen_cameras_background(
+        self,
+        changed_labels: set[str] | None = None,
+        refresh_devices: bool = False,
+    ) -> bool:
+        if changed_labels is not None and not changed_labels:
+            return False
         self.begin_reopen()
         thread = threading.Thread(
             target=self.reopen_cameras,
-            kwargs={"already_marked": True},
+            kwargs={
+                "already_marked": True,
+                "changed_labels": changed_labels,
+                "refresh_devices": refresh_devices,
+            },
             name="camera-reopen",
             daemon=True,
         )
         thread.start()
+        return True
 
     def close_cameras(self) -> None:
         with self.lock:
@@ -2019,9 +2275,13 @@ class RecorderState:
             }
 
     def close(self) -> None:
-        if self.recording:
-            self.stop_recording()
-        self.close_cameras()
+        # A startup/settings reopen may still be building workers in its
+        # background thread. Wait for that bounded operation before releasing
+        # cameras so it cannot publish new workers after shutdown has finished.
+        with self.reopen_lock:
+            if self.recording:
+                self.stop_recording()
+            self.close_cameras()
 
 
 STATE = RecorderState()
@@ -2306,6 +2566,24 @@ APP_HTML = r"""<!doctype html>
 
     function deviceByPath(path) {
       return settings.devices.find(device => device.source === path || device.path === path) || null;
+    }
+
+    // Per-camera backend override. "" means follow the machine-wide Backend
+    // above, which is the right answer until one camera misbehaves on it.
+    const BACKEND_CHOICES = [
+      ["", "Default (use machine setting)"],
+      ["v4l2", "v4l2 (Linux)"],
+      ["dshow", "dshow (Windows)"],
+      ["msmf", "msmf (Windows)"],
+      ["avfoundation", "avfoundation (macOS)"],
+      ["auto", "auto"],
+    ];
+
+    function backendOptions(current) {
+      const value = String(current ?? "");
+      return BACKEND_CHOICES.map(([name, label]) =>
+        `<option value="${escapeAttr(name)}" ${name === value ? "selected" : ""}>${escapeAttr(label)}</option>`
+      ).join("");
     }
 
     const DEFAULT_LIMITS = {min_width: 1280, min_height: 720, min_fps: 24, text: "1280x720 @ 24fps"};
@@ -2747,6 +3025,7 @@ APP_HTML = r"""<!doctype html>
             <label>Folder <input data-field="folder" value="${escapeAttr(camera.folder ?? "")}"></label>
             <label>Device <select data-field="source">${devices}</select></label>
             <label>Camera Mode <select data-role="mode"></select></label>
+            <label>Backend <select data-field="backend">${backendOptions(camera.backend)}</select></label>
             <input data-field="width" type="hidden" value="${camera.width ?? ""}">
             <input data-field="height" type="hidden" value="${camera.height ?? ""}">
             <input data-field="fps" type="hidden" value="${camera.fps ?? ""}">
@@ -3495,9 +3774,25 @@ class RecorderHandler(BaseHTTPRequestHandler):
                         raise RuntimeError("Stop recording before changing settings.")
                     if STATE.reopening:
                         raise RuntimeError("Camera settings are already being applied.")
+                    old_cameras = [dict(camera) for camera in config.CAMERAS]
+                    old_backend = str(config.CAMERA_BACKEND)
                 warnings = apply_settings(payload)
-                STATE.reopen_cameras_background()
-                self.send_json({"ok": True, "reopening": True, "warnings": warnings})
+                changed, refresh_devices = changed_camera_labels(
+                    old_cameras,
+                    config.CAMERAS,
+                    old_backend,
+                    str(config.CAMERA_BACKEND),
+                )
+                reopened = STATE.reopen_cameras_background(
+                    changed_labels=changed,
+                    refresh_devices=refresh_devices,
+                )
+                self.send_json({
+                    "ok": True,
+                    "reopening": reopened,
+                    "warnings": warnings,
+                    "changed_cameras": sorted(changed),
+                })
                 return
             if self.path == "/api/release_cameras":
                 # Lets the operator hand the cameras to another program without
@@ -3517,7 +3812,7 @@ class RecorderHandler(BaseHTTPRequestHandler):
                         raise RuntimeError("Stop recording first.")
                     if STATE.reopening:
                         raise RuntimeError("The cameras are already being reopened.")
-                STATE.reopen_cameras_background()
+                STATE.reopen_cameras_background(refresh_devices=True)
                 self.send_json({"ok": True, "reopening": True})
                 return
             if self.path == "/api/reject_take":
@@ -3674,8 +3969,8 @@ def main() -> int:
         webbrowser.open(running)
         return 1
 
-    STATE.reopen_cameras()
     server = make_server()
+    STATE.reopen_cameras_background(refresh_devices=True)
     host, port = server.server_address
     url = f"http://{host}:{port}"
     print(f"Recorder running at {url}", flush=True)
@@ -3715,4 +4010,10 @@ def make_server() -> ThreadingHTTPServer:
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--probe-msmf-index":
+        try:
+            probe_index = int(sys.argv[2])
+        except ValueError:
+            raise SystemExit("MSMF probe index must be an integer.")
+        raise SystemExit(msmf_probe_process(probe_index))
     raise SystemExit(main())
