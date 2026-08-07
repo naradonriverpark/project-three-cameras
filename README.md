@@ -133,5 +133,20 @@ creates ignored H.264 preview copies under `.review_cache/` when needed.
 ## Platform Notes
 
 Linux uses stable `/dev/v4l/by-id/...` camera paths when available, so reconnecting
-a webcam is less likely to swap left/middle/right. Windows and macOS fall back to
-OpenCV camera indices; those should be verified in Settings after reconnecting.
+a webcam is less likely to swap left/middle/right.
+
+Windows stores cameras by DirectShow device name for the same reason: DirectShow
+renumbers every camera whenever one is replugged, which would otherwise reassign
+left/middle/right silently. The name is resolved to the current index each time
+the cameras open, and a camera that is not connected reports that by name instead
+of opening whichever device inherited its old index. Rigs built from several
+identical cameras fall back to the unique PnP path, since those share a name.
+
+Settings lists the modes each camera really supports on Windows by asking ffmpeg
+(`-list_options`), because OpenCV can only report the mode already negotiated.
+Note that OpenCV's DirectShow backend ignores requests to switch to MJPG, so a
+camera limited to raw YUYV is limited by USB bandwidth: on USB 2.0 that caps
+1280x720 at about 15fps. Prefer a USB 3.0 port for any camera without MJPG.
+
+macOS still falls back to plain OpenCV indices; verify those in Settings after
+reconnecting anything.

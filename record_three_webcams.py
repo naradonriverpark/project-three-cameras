@@ -100,6 +100,14 @@ def backend_value(name: str) -> int:
 def normalize_source(source: str) -> int | str:
     if source.isdigit():
         return int(source)
+    if os.name == "nt":
+        # DirectShow renumbers every camera whenever one is replugged, which
+        # silently swaps left/right in the dataset. Cameras are therefore
+        # stored by device name and resolved to today's index here -- the
+        # Windows counterpart of Linux's /dev/v4l/by-id paths.
+        for index, device in enumerate(dshow_devices()):
+            if source in (device["name"], device["alt"]):
+                return index
     source_path = Path(source)
     if source_path.exists():
         try:
@@ -698,6 +706,12 @@ def enumerate_frame_rates(fd: int, pixel_format: int, width: int, height: int) -
 
 def list_camera_devices() -> list[dict[str, Any]]:
     if platform.system() != "Linux":
+        if platform.system() == "Windows":
+            # Real names and full mode lists, so Settings can offer something
+            # other than whatever the camera happened to negotiate.
+            detailed = list_dshow_camera_devices()
+            if detailed:
+                return detailed
         return list_generic_camera_devices()
 
     names = device_name_map()
@@ -727,6 +741,158 @@ def list_camera_devices() -> list[dict[str, Any]]:
                 "warning": warning,
                 "recommended": recommended,
                 "stable": path in stable_paths,
+            }
+        )
+    return devices
+
+
+# DirectShow exposes every media type a camera supports, but OpenCV gives no
+# way to read them, so Settings could only ever show the mode already
+# negotiated. ffmpeg can enumerate them, and we already depend on it.
+DSHOW_DEVICE_LINE = re.compile(r'"([^"]+)"\s*\((video|audio)\)')
+DSHOW_ALT_LINE = re.compile(r'Alternative name\s+"([^"]+)"')
+DSHOW_MODE_LINE = re.compile(
+    r"(?:vcodec|pixel_format)=(\S+)\s+"
+    r"min s=(\d+)x(\d+) fps=([\d.]+)\s+"
+    r"max s=(\d+)x(\d+) fps=([\d.]+)"
+)
+FFMPEG_FOURCC = {"mjpeg": "MJPG", "yuyv422": "YUY2", "uyvy422": "UYVY", "nv12": "NV12"}
+STANDARD_RATES = (60, 50, 30, 25, 24, 20, 15, 10, 5)
+
+DSHOW_DEVICE_CACHE: list[dict[str, str]] = []
+DSHOW_MODE_CACHE: dict[str, list[dict[str, Any]]] = {}
+
+
+def run_ffmpeg_probe(args: list[str]) -> str:
+    """DirectShow enumeration reports on stderr and exits non-zero by design."""
+    try:
+        result = subprocess.run(
+            [ffmpeg_binary(), "-hide_banner", *args],
+            capture_output=True, text=True, timeout=30,
+        )
+    except (RuntimeError, OSError, subprocess.SubprocessError):
+        return ""
+    return result.stderr or ""
+
+
+def dshow_devices(refresh: bool = False) -> list[dict[str, str]]:
+    """Video capture devices in DirectShow order, which is OpenCV's index order.
+
+    Each entry carries the friendly name and the PnP "alternative name". Two
+    cameras of the same model share a friendly name, and a rig built from three
+    identical webcams would be unresolvable by name alone; the alternative name
+    encodes the USB path and stays unique.
+    """
+    global DSHOW_DEVICE_CACHE
+    if DSHOW_DEVICE_CACHE and not refresh:
+        return DSHOW_DEVICE_CACHE
+
+    output = run_ffmpeg_probe(["-list_devices", "true", "-f", "dshow", "-i", "dummy"])
+    devices: list[dict[str, str]] = []
+    current: dict[str, str] | None = None
+    for line in output.splitlines():
+        device = DSHOW_DEVICE_LINE.search(line)
+        if device:
+            name, kind = device.groups()
+            current = {"name": name, "alt": ""} if kind == "video" else None
+            if current is not None:
+                devices.append(current)
+            continue
+        alt = DSHOW_ALT_LINE.search(line)
+        if alt and current is not None and not current["alt"]:
+            current["alt"] = alt.group(1)
+
+    DSHOW_DEVICE_CACHE = devices
+    return devices
+
+
+def dshow_device_names(refresh: bool = False) -> list[str]:
+    return [device["name"] for device in dshow_devices(refresh)]
+
+
+def dshow_device_key(index: int) -> str:
+    """Stable identifier for a camera: its name, or its USB path if ambiguous."""
+    devices = dshow_devices()
+    if index >= len(devices):
+        return str(index)
+    device = devices[index]
+    duplicated = sum(1 for other in devices if other["name"] == device["name"]) > 1
+    return device["alt"] if duplicated and device["alt"] else device["name"]
+
+
+def dshow_modes(name: str, refresh: bool = False) -> list[dict[str, Any]]:
+    """Every resolution/format the camera advertises, not just the current one."""
+    if name in DSHOW_MODE_CACHE and not refresh:
+        return DSHOW_MODE_CACHE[name]
+
+    output = run_ffmpeg_probe(["-list_options", "true", "-f", "dshow", "-i", f"video={name}"])
+    collected: dict[tuple[str, int, int], dict[str, Any]] = {}
+    for raw_format, _, _, min_fps, width, height, max_fps in DSHOW_MODE_LINE.findall(output):
+        fourcc = FFMPEG_FOURCC.get(raw_format, raw_format[:4].upper())
+        low, high = float(min_fps), float(max_fps)
+        rates = [rate for rate in STANDARD_RATES if low - 0.5 <= rate <= high + 0.5]
+        if not rates:
+            rates = [max(1, int(round(high)))]
+        key = (fourcc, int(width), int(height))
+        entry = collected.setdefault(
+            key,
+            {"fourcc": fourcc, "description": raw_format,
+             "width": int(width), "height": int(height), "fps_values": []},
+        )
+        entry["fps_values"] = sorted(set(entry["fps_values"]) | set(rates), reverse=True)
+
+    modes = sorted(
+        collected.values(),
+        key=lambda mode: (mode["width"] * mode["height"], max(mode["fps_values"])),
+        reverse=True,
+    )
+    for mode in modes:
+        mode["meets_floor"] = mode_meets_floor(mode)
+    if modes:
+        DSHOW_MODE_CACHE[name] = modes
+    return modes
+
+
+def list_dshow_camera_devices() -> list[dict[str, Any]]:
+    names = dshow_device_names()
+    if not names:
+        return []
+
+    devices = []
+    for index, name in enumerate(names):
+        modes = dshow_modes(name)
+        # The RealSense exposes a separate depth node that looks like a camera
+        # but never produces colour video.
+        lowered = name.lower()
+        is_depth = "depth" in lowered and "rgb" not in lowered
+        qualifying = [mode for mode in modes if mode.get("meets_floor")]
+        if is_depth:
+            warning = "Depth stream, not normal colour video."
+        elif not modes:
+            warning = "Could not read this camera's modes; it may be in use."
+        elif not qualifying:
+            best = max(modes, key=lambda m: (m["width"] * m["height"], max(m["fps_values"])))
+            warning = (
+                f"No mode reaches {QUALITY_FLOOR_TEXT}. Best available is "
+                f"{best['width']}x{best['height']} @ {max(best['fps_values'])}fps {best['fourcc']}."
+            )
+        else:
+            warning = ""
+        devices.append(
+            {
+                "path": str(index),
+                # Stored in the config by identity, not index, so replugging a
+                # camera cannot silently reassign left/middle/right.
+                "source": dshow_device_key(index),
+                "name": name,
+                "modes": modes,
+                "usable": bool(modes) and not is_depth,
+                "recordable": not is_depth,
+                "kind": "Depth stream" if is_depth else "Color camera",
+                "warning": warning,
+                # None when nothing clears the floor, which is the honest answer.
+                "recommended": best_mode(modes),
+                "stable": False,
             }
         )
     return devices
@@ -865,8 +1031,12 @@ def describe_capture(capture: cv2.VideoCapture) -> dict[str, Any]:
 
 
 def open_capture(camera: dict[str, Any]) -> cv2.VideoCapture:
+    source = str(camera["source"])
+    resolved = normalize_source(source)
+    if os.name == "nt" and isinstance(resolved, str) and not source.isdigit():
+        raise RuntimeError(f"'{source}' is not connected")
     with CAMERA_IO_LOCK:
-        capture = cv2.VideoCapture(normalize_source(str(camera["source"])), resolved_backend())
+        capture = cv2.VideoCapture(resolved, resolved_backend())
         fourcc = fourcc_value(camera.get("fourcc"))
         if fourcc is not None:
             capture.set(cv2.CAP_PROP_FOURCC, fourcc)
@@ -1214,6 +1384,10 @@ class RecorderState:
             workers = []
             try:
                 self.close_cameras()
+                if os.name == "nt":
+                    # Re-read the device list once so name lookups reflect any
+                    # camera that was plugged or unplugged since the last open.
+                    dshow_device_names(refresh=True)
                 for camera in config.CAMERAS:
                     try:
                         capture = open_capture(camera)
@@ -1474,6 +1648,12 @@ APP_HTML = r"""<!doctype html>
     .status-pill.needs_review, .status-pill.needs_recording { color: var(--warn); background: #fff5d6; border-color: #f0d787; }
     .hint, .errors { color: var(--muted); font-size: 14px; }
     .errors { color: var(--danger); margin-bottom: 12px; }
+    /* Action failures live here instead of in the status line, which the
+       twice-a-second status poll overwrites before it can be read. */
+    .action-error { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 12px; align-items: start; margin-bottom: 12px; padding: 12px; border: 1px solid #edd1d5; border-radius: 8px; background: #fff7f8; }
+    .action-error strong { display: block; margin-bottom: 4px; color: var(--danger); font-size: 15px; }
+    .action-error .detail { color: var(--text); font-size: 14px; line-height: 1.4; overflow-wrap: anywhere; user-select: text; }
+    .action-error .when { margin-top: 4px; color: var(--muted); font-size: 12px; }
     .hidden { display: none; }
     @media (max-width: 860px) {
       header, .toolbar, .review-controls { grid-template-columns: 1fr 1fr; flex-wrap: wrap; }
@@ -1494,6 +1674,11 @@ APP_HTML = r"""<!doctype html>
   </header>
 
   <main>
+    <div id="actionError" class="action-error hidden">
+      <div id="actionErrorText"></div>
+      <button id="actionErrorClose">Dismiss</button>
+    </div>
+
     <section id="recordPage">
       <div id="errors" class="errors hidden"></div>
       <div id="progressSummary" class="panel hint" style="margin-bottom:12px;"></div>
@@ -1704,8 +1889,8 @@ APP_HTML = r"""<!doctype html>
       if (leavingReview) unloadReviewVideos(true);
       Object.entries(pages).forEach(([key, page]) => page.classList.toggle("hidden", key !== name));
       document.querySelectorAll(".tab").forEach(button => button.classList.toggle("active", button.dataset.page === name));
-      if (name === "review") loadLibrary();
-      if (name === "settings") loadSettings();
+      if (name === "review") loadLibrary().catch(reportFailure("Could not load the word list"));
+      if (name === "settings") loadSettings().catch(reportFailure("Could not load settings"));
     }
 
     document.querySelectorAll(".tab").forEach(button => button.addEventListener("click", () => showPage(button.dataset.page)));
@@ -1785,26 +1970,51 @@ APP_HTML = r"""<!doctype html>
       }
     }
 
+    const actionError = document.getElementById("actionError");
+    const actionErrorText = document.getElementById("actionErrorText");
+
+    function showActionError(title, message) {
+      actionErrorText.innerHTML =
+        `<strong>${escapeAttr(title)}</strong>` +
+        `<div class="detail">${escapeAttr(message || "No details were returned.")}</div>` +
+        `<div class="when">${escapeAttr(new Date().toLocaleTimeString())}</div>`;
+      actionError.classList.remove("hidden");
+      actionError.scrollIntoView({block: "nearest"});
+    }
+
+    function clearActionError() {
+      actionError.classList.add("hidden");
+      actionErrorText.textContent = "";
+    }
+
+    document.getElementById("actionErrorClose").addEventListener("click", clearActionError);
+
+    function reportFailure(title) {
+      return (error) => showActionError(title, error && error.message);
+    }
+
     recordBtn.addEventListener("click", async () => {
       try {
         const payload = await postJson("/api/start", {vocab: wordSelect.value});
+        clearActionError();
         setRecording(true);
         recordStatusText.textContent = `Recording ${payload.word}`;
         recordStatusDetail.textContent = `${payload.vocab_id}`;
         recordTakePill.textContent = `take ${String(payload.take).padStart(3, "0")}`;
       } catch (error) {
-        recordStatusText.textContent = error.message;
+        showActionError("Could not start recording", error.message);
       }
     });
 
     stopBtn.addEventListener("click", async () => {
       try {
         const payload = await postJson("/api/stop");
+        clearActionError();
         setRecording(false);
         recordStatusText.textContent = `Saved ${payload.files.length} files`;
-        loadLibrary();
+        loadLibrary().catch(reportFailure("Could not refresh the word list"));
       } catch (error) {
-        recordStatusText.textContent = error.message;
+        showActionError("Could not stop recording", error.message);
       }
     });
 
@@ -1849,7 +2059,8 @@ APP_HTML = r"""<!doctype html>
           const source = device.source || device.path;
           const selected = device.source === camera.source || device.path === camera.source;
           const disabled = !device.recordable && !selected ? "disabled" : "";
-          const label = `${device.recordable ? "" : "Not RGB - "}${device.name} | ${device.kind || "Camera"} (${source})`;
+          const shown = /^\d+$/.test(String(source)) ? `index ${source}` : `index ${device.path} now`;
+          const label = `${device.recordable ? "" : "Not RGB - "}${device.name} | ${device.kind || "Camera"} (${shown})`;
           return `<option value="${escapeAttr(source)}" ${selected ? "selected" : ""} ${disabled}>${escapeAttr(label)}</option>`;
         }).join("");
         div.innerHTML = `
@@ -1977,6 +2188,7 @@ APP_HTML = r"""<!doctype html>
         label.textContent = "Saving settings...";
         const submitted = collectSettings();
         const payload = await postJson("/api/settings", submitted);
+        clearActionError();
         label.textContent = payload.reopening ? "Saved. Reopening cameras..." : "Saved.";
         // Update in place rather than re-fetching /api/settings: that endpoint
         // rescans camera devices, which would collide with the reopen that has
@@ -1985,7 +2197,8 @@ APP_HTML = r"""<!doctype html>
         if (settings) settings.cameras = submitted.cameras;
         await refreshStatus();
       } catch (error) {
-        label.textContent = error.message;
+        label.textContent = "Not saved.";
+        showActionError("Could not save settings", error.message);
       } finally {
         button.disabled = false;
       }
@@ -2193,7 +2406,7 @@ APP_HTML = r"""<!doctype html>
     }
 
     takeSelect.addEventListener("change", () => renderReview(true));
-    document.getElementById("refreshLibraryBtn").addEventListener("click", loadLibrary);
+    document.getElementById("refreshLibraryBtn").addEventListener("click", () => loadLibrary().catch(reportFailure("Could not refresh the word list")));
     async function playAllVideos() {
       const videos = [...reviewVideos.querySelectorAll("video")];
       videos.forEach(video => video.currentTime = 0);
@@ -2213,8 +2426,14 @@ APP_HTML = r"""<!doctype html>
       const currentSlug = selectedWord;
       const take = selectedTake();
       if (!selectedWord || !take) return;
-      await postJson("/api/review", {slug: selectedWord, take: take.take, accepted});
-      await loadLibrary();
+      try {
+        await postJson("/api/review", {slug: selectedWord, take: take.take, accepted});
+        clearActionError();
+      } catch (error) {
+        showActionError(accepted ? "Could not accept this take" : "Could not reject this take", error.message);
+        return;
+      }
+      await loadLibrary().catch(reportFailure("Could not refresh the word list"));
       selectedWord = nextNeedsReviewSlug(currentSlug);
       renderWordList();
       updateTakeSelect();
@@ -2231,15 +2450,24 @@ APP_HTML = r"""<!doctype html>
       if (!selectedWord || !take || !vocab) return;
       const label = `${vocab.word} take ${String(take.take).padStart(3, "0")}`;
       if (!confirm(`Delete ${label}? This removes the video files and updates the CSV.`)) return;
-      await postJson("/api/delete_take", {slug: selectedWord, take: take.take});
-      await loadLibrary();
+      try {
+        await postJson("/api/delete_take", {slug: selectedWord, take: take.take});
+        clearActionError();
+      } catch (error) {
+        showActionError(`Could not delete ${label}`, error.message);
+        return;
+      }
+      await loadLibrary().catch(reportFailure("Could not refresh the word list"));
       renderReview(false);
     });
 
     async function boot() {
-      await loadSettings();
+      // Each step reports and continues: a failure here used to abort boot
+      // before the status poll was ever scheduled, leaving a dead page with
+      // nothing on screen to say why.
+      await loadSettings().catch(reportFailure("Could not load settings"));
       await refreshStatus();
-      await loadLibrary();
+      await loadLibrary().catch(reportFailure("Could not load the word list"));
       setInterval(refreshStatus, 500);
     }
 
