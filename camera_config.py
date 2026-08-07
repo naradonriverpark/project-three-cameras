@@ -18,11 +18,18 @@ SERVER_PORT = 8765
 # Other useful values are "auto", "dshow" for Windows, and "avfoundation" for macOS.
 CAMERA_BACKEND = 'auto'
 
-# Dataset quality floor. Every angle must clear this or recording is refused,
-# and Settings will not offer modes below it.
+# Dataset quality target. Settings recommends the best mode that clears this
+# and warns about anything below it, but nothing is refused: some machines
+# simply cannot reach it (a RealSense behind a USB 2.0 hub tops out at
+# 1280x720 @ 15fps) and a smaller take beats no take at all.
+#
+# Set ENFORCE_QUALITY_FLOOR = True on a rig that must never record below spec
+# and the target becomes a hard requirement again -- below-target modes are
+# refused by Settings and recording will not start.
 MIN_WIDTH = 1280
 MIN_HEIGHT = 720
 MIN_FPS = 24
+ENFORCE_QUALITY_FLOOR = False
 
 # Preferred mode. Settings picks the closest match to this that a camera can do.
 PREFERRED_WIDTH = 1920

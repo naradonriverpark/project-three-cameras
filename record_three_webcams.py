@@ -150,6 +150,12 @@ PREFERRED_WIDTH = int(getattr(config, "PREFERRED_WIDTH", 1920))
 PREFERRED_HEIGHT = int(getattr(config, "PREFERRED_HEIGHT", 1080))
 PREFERRED_FPS = int(getattr(config, "PREFERRED_FPS", 30))
 
+# The quality target is advisory by default. Below-target modes stay selectable
+# and recording still starts, with a warning; some rigs cannot reach the target
+# at all and refusing to record there makes the app useless. Flip this on for a
+# rig that must never record below spec.
+ENFORCE_QUALITY_FLOOR = bool(getattr(config, "ENFORCE_QUALITY_FLOOR", False))
+
 QUALITY_FLOOR_TEXT = f"{MIN_WIDTH}x{MIN_HEIGHT} @ {MIN_FPS}fps"
 
 
@@ -190,14 +196,23 @@ def mode_rank(mode: dict[str, Any], fps: int | None) -> tuple:
 
 
 def best_mode(modes: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Best mode available, preferring the ones that clear the quality target.
+
+    Below-target modes are ranked rather than skipped: a camera that cannot
+    reach the target still needs something to recommend, and the target is
+    advisory. Under ENFORCE_QUALITY_FLOOR they are skipped again, so "no
+    recommendation" stays the honest answer when nothing is allowed.
+    """
     best = None
     best_key = None
     for mode in modes:
-        if not mode_meets_floor(mode):
-            continue
-        rates = [r for r in (mode.get("fps_values") or []) if float(r) >= MIN_FPS] or [None]
+        size_ok = resolution_ok(mode.get("width"), mode.get("height"))
+        rates = [float(rate) for rate in (mode.get("fps_values") or [])] or [None]
         for rate in rates:
-            key = mode_rank(mode, rate)
+            meets = size_ok and (rate is None or rate >= MIN_FPS)
+            if ENFORCE_QUALITY_FLOOR and not meets:
+                continue
+            key = (1 if meets else 0,) + mode_rank(mode, rate)
             if best_key is None or key > best_key:
                 best_key = key
                 best = {
@@ -207,6 +222,80 @@ def best_mode(modes: list[dict[str, Any]]) -> dict[str, Any] | None:
                     "fps": int(rate) if rate else None,
                 }
     return best
+
+
+def below_target_warning(modes: list[dict[str, Any]]) -> str:
+    """One sentence for a camera whose every mode sits under the target.
+
+    Ranks the modes here rather than calling best_mode(), which returns None
+    under ENFORCE_QUALITY_FLOOR -- and "best available" is exactly what the
+    operator needs to read in that case.
+    """
+    best = None
+    best_key = None
+    for mode in modes:
+        for rate in ([float(rate) for rate in (mode.get("fps_values") or [])] or [None]):
+            key = mode_rank(mode, rate)
+            if best_key is None or key > best_key:
+                best_key = key
+                best = (mode, rate)
+    if not best:
+        return f"No mode reaches the {QUALITY_FLOOR_TEXT} target."
+    mode, rate = best
+    detail = f"{mode.get('width')}x{mode.get('height')}"
+    if rate:
+        detail += f" @ {rate:g}fps"
+    if mode.get("fourcc"):
+        detail += f" {mode['fourcc']}"
+    if ENFORCE_QUALITY_FLOOR:
+        return (
+            f"No mode reaches the {QUALITY_FLOOR_TEXT} target. Best available is {detail}. "
+            "This camera cannot be used while ENFORCE_QUALITY_FLOOR is on."
+        )
+    return (
+        f"Below the {QUALITY_FLOOR_TEXT} target -- best available is {detail}. "
+        "Recording still works; the clips are just lower quality."
+    )
+
+
+def mixed_fps_warnings(cameras: list[dict[str, Any]]) -> list[str]:
+    """Warn when the three angles are not on one frame rate.
+
+    segment_takes.py detects repetition boundaries on one angle and applies
+    them to all three by frame index. A 30fps angle and a 15fps angle start and
+    stop together but end up with different frame counts, so frame N is a
+    different instant per angle and every boundary lands in the wrong place.
+    verify_take() does catch it -- but only after the clips are encoded.
+    """
+    rates: dict[float, list[str]] = {}
+    for camera in cameras:
+        fps = camera.get("fps")
+        if fps in (None, "", 0):
+            continue
+        try:
+            rates.setdefault(float(fps), []).append(str(camera.get("display_name") or camera.get("label")))
+        except (TypeError, ValueError):
+            continue
+    if len(rates) < 2:
+        return []
+    detail = "; ".join(f"{', '.join(names)} at {rate:g}fps" for rate, names in sorted(rates.items()))
+    return [
+        f"The angles are not all on the same frame rate ({detail}). "
+        "segment_takes.py cuts every angle by frame number, so the repetitions will not line up."
+    ]
+
+
+def floor_warnings(cameras: list[dict[str, Any]]) -> list[str]:
+    """Below-target messages for the configured camera modes."""
+    messages = []
+    for camera in cameras:
+        name = camera.get("display_name") or camera.get("label")
+        if not resolution_ok(camera.get("width"), camera.get("height")):
+            requested = f"{camera.get('width') or '?'}x{camera.get('height') or '?'}"
+            messages.append(f"{name}: {requested} is below the {QUALITY_FLOOR_TEXT} target.")
+        if not fps_ok(camera.get("fps")):
+            messages.append(f"{name}: {camera.get('fps')}fps is below the {MIN_FPS}fps target.")
+    return messages
 
 
 def sanitize_vocab(value: str) -> str:
@@ -728,15 +817,18 @@ def list_camera_devices() -> list[dict[str, Any]]:
         recommended = best_mode(modes) if stream["recordable"] else None
         warning = stream["warning"]
         if stream["recordable"] and not qualifying:
-            warning = f"No mode reaches the {QUALITY_FLOOR_TEXT} minimum. This camera cannot be used."
+            warning = below_target_warning(modes)
         devices.append(
             {
                 "path": path,
                 "source": stable_paths.get(path, path),
                 "name": name,
                 "modes": modes,
-                "usable": bool(qualifying) and bool(stream["recordable"]),
-                "recordable": bool(stream["recordable"]) and bool(qualifying),
+                "usable": bool(modes) and bool(stream["recordable"]),
+                # "recordable" answers "is this colour video?", not "is it good
+                # enough?". A camera under the target stays selectable and
+                # carries the warning instead.
+                "recordable": bool(stream["recordable"]) and (bool(qualifying) or not ENFORCE_QUALITY_FLOOR),
                 "kind": stream["kind"],
                 "warning": warning,
                 "recommended": recommended,
@@ -853,6 +945,66 @@ def dshow_modes(name: str, refresh: bool = False) -> list[dict[str, Any]]:
     return modes
 
 
+# Rates below this are listed by cameras that advertise a wide range, but they
+# are useless for sign capture -- motion blur at 10fps ruins the hand shape.
+# Kept only when a camera offers nothing faster.
+USABLE_FPS_FLOOR = 15
+
+# A camera advertising 15-60fps gets expanded into 15/20/24/25/30/50/60, which
+# is seven near-identical menu rows per resolution. Nobody picks 24 over 25 for
+# this dataset; the choices that matter are "as fast as it goes" and the two
+# round numbers every angle can agree on, since the three angles must share one
+# frame rate. Anything outside this set survives only as a camera's maximum.
+COMMON_RATES = (120, 60, 30, 15)
+
+
+def collapse_dshow_modes(modes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Merge away the pixel format, because DirectShow will not let us pick it.
+
+    Verified on this machine: opening with CAP_DSHOW and asking for MJPG at
+    1280x720 returns YUY2. OpenCV's DirectShow backend ignores
+    CAP_PROP_FOURCC entirely, so two menu entries that differ only by fourcc
+    issue exactly the same VideoCapture calls and give exactly the same stream.
+    Listing both doubles the menu and makes it look as though one is faster --
+    what actually differs is the resolution each format happens to be offered
+    at, since MJPG is usually advertised at sizes YUY2 is not.
+
+    So collapse to one entry per resolution and leave fourcc unset, which lets
+    DirectShow negotiate whatever format that resolution needs. On V4L2 the
+    fourcc request does work and MJPG is what makes 1080p30 fit on USB 2.0, so
+    this only ever runs for DirectShow.
+    """
+    if resolved_backend() != cv2.CAP_DSHOW:
+        return modes
+
+    merged: dict[tuple[int, int], dict[str, Any]] = {}
+    for mode in modes:
+        width, height = int(mode["width"]), int(mode["height"])
+        entry = merged.setdefault(
+            (width, height),
+            {"fourcc": None, "width": width, "height": height, "fps_values": [], "formats": []},
+        )
+        entry["fps_values"] = sorted(set(entry["fps_values"]) | set(mode["fps_values"]), reverse=True)
+        if mode.get("fourcc") and mode["fourcc"] not in entry["formats"]:
+            entry["formats"].append(mode["fourcc"])
+
+    collapsed = []
+    for entry in merged.values():
+        usable = [rate for rate in entry["fps_values"] if rate >= USABLE_FPS_FLOOR]
+        usable = usable or entry["fps_values"][:1]
+        # Always keep the fastest, even when it is an odd number like 300.
+        trimmed = [rate for rate in usable if rate in COMMON_RATES or rate == usable[0]]
+        entry["fps_values"] = trimmed or usable[:1]
+        entry["description"] = "/".join(entry.pop("formats")) or "negotiated"
+        entry["meets_floor"] = mode_meets_floor(entry)
+        collapsed.append(entry)
+    return sorted(
+        collapsed,
+        key=lambda mode: (mode["width"] * mode["height"], max(mode["fps_values"])),
+        reverse=True,
+    )
+
+
 def list_dshow_camera_devices() -> list[dict[str, Any]]:
     names = dshow_device_names()
     if not names:
@@ -860,7 +1012,7 @@ def list_dshow_camera_devices() -> list[dict[str, Any]]:
 
     devices = []
     for index, name in enumerate(names):
-        modes = dshow_modes(name)
+        modes = collapse_dshow_modes(dshow_modes(name))
         # The RealSense exposes a separate depth node that looks like a camera
         # but never produces colour video.
         lowered = name.lower()
@@ -871,11 +1023,7 @@ def list_dshow_camera_devices() -> list[dict[str, Any]]:
         elif not modes:
             warning = "Could not read this camera's modes; it may be in use."
         elif not qualifying:
-            best = max(modes, key=lambda m: (m["width"] * m["height"], max(m["fps_values"])))
-            warning = (
-                f"No mode reaches {QUALITY_FLOOR_TEXT}. Best available is "
-                f"{best['width']}x{best['height']} @ {max(best['fps_values'])}fps {best['fourcc']}."
-            )
+            warning = below_target_warning(modes)
         else:
             warning = ""
         devices.append(
@@ -887,10 +1035,10 @@ def list_dshow_camera_devices() -> list[dict[str, Any]]:
                 "name": name,
                 "modes": modes,
                 "usable": bool(modes) and not is_depth,
-                "recordable": not is_depth,
+                "recordable": not is_depth and (bool(qualifying) or not ENFORCE_QUALITY_FLOOR),
                 "kind": "Depth stream" if is_depth else "Color camera",
                 "warning": warning,
-                # None when nothing clears the floor, which is the honest answer.
+                # None only when nothing is allowed, which is the honest answer.
                 "recommended": best_mode(modes),
                 "stable": False,
             }
@@ -960,8 +1108,8 @@ def list_generic_camera_devices(limit: int = 10) -> list[dict[str, Any]]:
                     "usable": True,
                     "recordable": True,
                     "kind": "Color camera",
-                    "warning": "" if mode["meets_floor"] else f"Below the {QUALITY_FLOOR_TEXT} minimum.",
-                    "recommended": mode if mode["meets_floor"] else None,
+                    "warning": "" if mode["meets_floor"] else below_target_warning([mode]),
+                    "recommended": best_mode([mode]),
                     "stable": False,
                 }
             )
@@ -992,12 +1140,11 @@ def list_generic_camera_devices(limit: int = 10) -> list[dict[str, Any]]:
                     # right now, not a capability list. A camera sitting at
                     # 640x480 may still do 720p, and marking it unrecordable
                     # would grey out every option with no better mode to pick.
-                    # Keep it selectable and carry the warning; the floor is
-                    # still enforced in apply_settings and start_recording.
+                    # Keep it selectable and carry the warning.
                     "usable": True,
                     "recordable": True,
                     "kind": "Color camera",
-                    "warning": "" if qualifying else f"Below the {QUALITY_FLOOR_TEXT} minimum.",
+                    "warning": "" if qualifying else below_target_warning(modes),
                     "recommended": best_mode(modes),
                     "stable": False,
                 }
@@ -1095,11 +1242,12 @@ def current_settings() -> dict[str, Any]:
             "min_height": MIN_HEIGHT,
             "min_fps": MIN_FPS,
             "text": QUALITY_FLOOR_TEXT,
+            "enforce": ENFORCE_QUALITY_FLOOR,
         },
     }
 
 
-def apply_settings(payload: dict[str, Any]) -> None:
+def apply_settings(payload: dict[str, Any]) -> list[str]:
     config.CAMERA_BACKEND = str(payload.get("backend", config.CAMERA_BACKEND)).strip() or "v4l2"
     config.OUTPUT_ROOT = str(payload.get("output_root", config.OUTPUT_ROOT)).strip() or "recordings"
     config.VIDEO_EXTENSION = str(payload.get("video_extension", config.VIDEO_EXTENSION)).strip() or ".mp4"
@@ -1125,18 +1273,19 @@ def apply_settings(payload: dict[str, Any]) -> None:
         )
     if len(cameras) != 3:
         raise ValueError("Exactly three cameras are required.")
-    for camera in cameras:
-        name = camera["display_name"]
-        if not resolution_ok(camera["width"], camera["height"]):
-            requested = f"{camera['width'] or '?'}x{camera['height'] or '?'}"
-            raise ValueError(
-                f"{name}: {requested} is below the {QUALITY_FLOOR_TEXT} minimum. "
-                "Pick an explicit mode instead of the camera default."
-            )
-        if not fps_ok(camera["fps"]):
-            raise ValueError(f"{name}: {camera['fps']}fps is below the {MIN_FPS}fps minimum.")
+
+    # Below-target modes are reported, not refused. Some rigs cannot reach the
+    # target at all, and a smaller take beats no take. ENFORCE_QUALITY_FLOOR
+    # puts the refusal back for a rig that must never record below spec.
+    below_target = floor_warnings(cameras)
+    if below_target and ENFORCE_QUALITY_FLOOR:
+        raise ValueError(
+            " ".join(below_target)
+            + " Pick a higher mode, or set ENFORCE_QUALITY_FLOOR = False in camera_config.py."
+        )
     config.CAMERAS = cameras
     write_config_file()
+    return below_target + mixed_fps_warnings(cameras)
 
 
 def local_config_path() -> Path:
@@ -1455,20 +1604,33 @@ class RecorderState:
         if len(workers) != 3:
             raise RuntimeError("All three cameras must be open before recording.")
 
+        # A camera producing nothing is fatal; a camera producing something
+        # small is not. Quality complaints come back as warnings so the take
+        # still happens -- the operator can see them and decide.
         problems = []
+        warnings = []
         for worker in workers:
             name = worker.camera["display_name"]
             actual = worker.actual
             if not resolution_ok(actual.get("width"), actual.get("height")):
-                problems.append(
+                (problems if ENFORCE_QUALITY_FLOOR else warnings).append(
                     f"{name} negotiated {actual.get('width')}x{actual.get('height')}, "
-                    f"below the {QUALITY_FLOOR_TEXT} minimum"
+                    f"below the {QUALITY_FLOOR_TEXT} target"
                 )
             live_fps = worker.observed_fps
             if live_fps < 1:
                 problems.append(f"{name} is not delivering frames (live {live_fps:.1f}fps)")
             elif live_fps < MIN_FPS * 0.8:
-                problems.append(f"{name} is only delivering {live_fps:.1f}fps, under the {MIN_FPS}fps minimum")
+                (problems if ENFORCE_QUALITY_FLOOR else warnings).append(
+                    f"{name} is only delivering {live_fps:.1f}fps, under the {MIN_FPS}fps target"
+                )
+        # Compare what the drivers negotiated, not what the config asked for:
+        # start_recording() @1412 builds each VideoWriter from CAP_PROP_FPS, so
+        # the negotiated rate is what decides the frame count of each file.
+        warnings.extend(mixed_fps_warnings([
+            {"display_name": worker.camera["display_name"], "fps": worker.actual.get("fps")}
+            for worker in workers
+        ]))
         if problems:
             raise RuntimeError("Cannot record: " + "; ".join(problems) + ".")
 
@@ -1512,6 +1674,7 @@ class RecorderState:
             "vocab_id": vocab_row["vocab_id"],
             "take": take,
             "files": [str(path) for path in created_paths],
+            "warnings": warnings,
         }
 
     def stop_recording(self) -> dict[str, Any]:
@@ -1654,6 +1817,17 @@ APP_HTML = r"""<!doctype html>
     .action-error strong { display: block; margin-bottom: 4px; color: var(--danger); font-size: 15px; }
     .action-error .detail { color: var(--text); font-size: 14px; line-height: 1.4; overflow-wrap: anywhere; user-select: text; }
     .action-error .when { margin-top: 4px; color: var(--muted); font-size: 12px; }
+    /* Quality warnings get their own banner: the settings saved and the take
+       started, so they must not be dressed up as failures. */
+    .action-notice { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 12px; align-items: start; margin-bottom: 12px; padding: 12px; border: 1px solid #f0d787; border-radius: 8px; background: #fff8e2; }
+    .action-notice strong { display: block; margin-bottom: 4px; color: #8a6100; font-size: 15px; }
+    .action-notice ul { margin: 0; padding-left: 18px; color: var(--text); font-size: 14px; line-height: 1.45; overflow-wrap: anywhere; user-select: text; }
+    .action-notice .when { margin-top: 4px; color: var(--muted); font-size: 12px; }
+    /* Save follows the viewport instead of hiding below three camera panels.
+       It sits outside .panel on purpose: .panel sets overflow:hidden, which
+       makes it a scrollport and would pin a sticky child in place. */
+    .settings-actions { position: sticky; bottom: 12px; z-index: 5; display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin-top: 12px; padding: 12px; border: 1px solid var(--line); border-radius: 8px; background: rgba(255, 255, 255, .96); box-shadow: 0 4px 18px rgba(32, 37, 34, .12); }
+    .settings-actions button { min-width: 200px; }
     .hidden { display: none; }
     @media (max-width: 860px) {
       header, .toolbar, .review-controls { grid-template-columns: 1fr 1fr; flex-wrap: wrap; }
@@ -1677,6 +1851,11 @@ APP_HTML = r"""<!doctype html>
     <div id="actionError" class="action-error hidden">
       <div id="actionErrorText"></div>
       <button id="actionErrorClose">Dismiss</button>
+    </div>
+
+    <div id="actionNotice" class="action-notice hidden">
+      <div id="actionNoticeText"></div>
+      <button id="actionNoticeClose">Dismiss</button>
     </div>
 
     <section id="recordPage">
@@ -1741,6 +1920,7 @@ APP_HTML = r"""<!doctype html>
       <div class="panel">
         <div class="settings-grid">
           <label>Backend <select id="backend"><option>v4l2</option><option>auto</option><option>dshow</option><option>avfoundation</option></select></label>
+          <label>Frame Rate (all angles) <select id="frameRate"></select></label>
           <label>Output Folder <input id="outputRoot"></label>
           <label>Video Ext <input id="videoExtension"></label>
           <label>Video Codec <input id="videoCodec"></label>
@@ -1749,9 +1929,12 @@ APP_HTML = r"""<!doctype html>
           <label>JPEG Quality <input id="jpegQuality" type="number"></label>
           <label>Take Digits <input id="takeDigits" type="number"></label>
         </div>
+        <div id="frameRateNote" class="hint" style="margin-top:8px;"></div>
         <div id="detectedDevices" class="device-list"></div>
         <div id="cameraSettings"></div>
-        <button id="saveSettingsBtn" style="margin-top:12px;">Save Settings</button>
+      </div>
+      <div class="settings-actions">
+        <button id="saveSettingsBtn" class="success">Save Settings</button>
         <span id="settingsStatus" class="hint"></span>
       </div>
     </section>
@@ -1823,16 +2006,26 @@ APP_HTML = r"""<!doctype html>
 
     function modeOptions(device) {
       if (!device) return [];
-      const MIN_FPS = limits().min_fps;
+      const {min_width, min_height, min_fps, enforce} = limits();
       const options = [];
       for (const mode of device.modes || []) {
-        if (!mode.meets_floor) continue;
-        const usable = (mode.fps_values || []).filter(rate => rate >= MIN_FPS);
-        const rates = mode.fps_values?.length ? usable : [""];
+        const sizeOk = Number(mode.width) >= min_width && Number(mode.height) >= min_height;
+        const rates = mode.fps_values?.length ? mode.fps_values : [""];
         for (const fps of rates) {
+          const meets = sizeOk && (fps === "" || Number(fps) >= min_fps);
+          // Below-target modes stay in the list unless the floor is enforced.
+          // Hiding them is what made a camera that cannot reach the target
+          // impossible to configure at all.
+          if (enforce && !meets) continue;
           options.push({
-            key: `${mode.fourcc}|${mode.width}|${mode.height}|${fps}`,
-            label: `${mode.width}x${mode.height}${fps ? ` @ ${fps}fps` : ""} ${mode.fourcc}`,
+            // Must match currentModeKey's `?? ""`, or a null fourcc stringifies
+            // to "null" and no stored mode ever matches its own option.
+            key: `${mode.fourcc ?? ""}|${mode.width}|${mode.height}|${fps}`,
+            // fourcc is null wherever the backend will not let us choose one.
+            label: `${mode.width}x${mode.height}${fps ? ` @ ${fps}fps` : ""}`
+              + (mode.fourcc ? ` ${mode.fourcc}` : "")
+              + (meets ? "" : " - below target"),
+            meets,
             fourcc: mode.fourcc,
             width: mode.width,
             height: mode.height,
@@ -1840,6 +2033,9 @@ APP_HTML = r"""<!doctype html>
           });
         }
       }
+      // Stable sort, so the modes that clear the target float to the top of the
+      // dropdown while everything keeps its original order within each group.
+      options.sort((a, b) => (b.meets ? 1 : 0) - (a.meets ? 1 : 0));
       return options;
     }
 
@@ -1993,10 +2189,36 @@ APP_HTML = r"""<!doctype html>
       return (error) => showActionError(title, error && error.message);
     }
 
+    const actionNotice = document.getElementById("actionNotice");
+    const actionNoticeText = document.getElementById("actionNoticeText");
+
+    // No scrollIntoView here, unlike showActionError: a warning is not urgent
+    // enough to move the page out from under whatever is being read.
+    function showActionNotice(title, messages) {
+      const lines = (messages || []).filter(Boolean);
+      if (!lines.length) {
+        clearActionNotice();
+        return;
+      }
+      actionNoticeText.innerHTML =
+        `<strong>${escapeAttr(title)}</strong>` +
+        `<ul>${lines.map(line => `<li>${escapeAttr(line)}</li>`).join("")}</ul>` +
+        `<div class="when">${escapeAttr(new Date().toLocaleTimeString())}</div>`;
+      actionNotice.classList.remove("hidden");
+    }
+
+    function clearActionNotice() {
+      actionNotice.classList.add("hidden");
+      actionNoticeText.textContent = "";
+    }
+
+    document.getElementById("actionNoticeClose").addEventListener("click", clearActionNotice);
+
     recordBtn.addEventListener("click", async () => {
       try {
         const payload = await postJson("/api/start", {vocab: wordSelect.value});
         clearActionError();
+        showActionNotice("Recording started, with warnings", payload.warnings);
         setRecording(true);
         recordStatusText.textContent = `Recording ${payload.word}`;
         recordStatusDetail.textContent = `${payload.vocab_id}`;
@@ -2037,6 +2259,62 @@ APP_HTML = r"""<!doctype html>
       }
     }
 
+    // Every angle has to record at one frame rate. segment_takes.py finds the
+    // repetition boundaries on a single angle and applies them to the other two
+    // by frame number, so a 30fps angle beside a 15fps angle produces clips that
+    // do not line up. Rather than warn about it after the fact, the mode pickers
+    // are driven from one shared rate and can only choose a resolution.
+    let cameraRows = [];
+    let sharedFps = "";
+
+    function selectedDevices() {
+      return [...document.querySelectorAll('.camera-settings [data-field="source"]')]
+        .map(select => deviceByPath(select.value));
+    }
+
+    function commonRates() {
+      const devices = selectedDevices();
+      if (!devices.length || devices.some(device => !device)) return [];
+      const sets = devices.map(device =>
+        new Set((device.modes || []).flatMap(mode => mode.fps_values || []).map(Number)));
+      return [...sets[0]].filter(rate => sets.every(set => set.has(rate))).sort((a, b) => b - a);
+    }
+
+    function syncFrameRate(options = {}) {
+      const select = document.getElementById("frameRate");
+      const note = document.getElementById("frameRateNote");
+      const rates = commonRates();
+
+      if (options.cameras) {
+        // Adopt the saved rate only when all three already agree on it.
+        const configured = [...new Set(options.cameras.map(camera => Number(camera.fps)).filter(Boolean))];
+        sharedFps = configured.length === 1 ? String(configured[0]) : "";
+      }
+
+      if (!rates.length) {
+        sharedFps = "";
+        select.innerHTML = `<option value="">no shared rate</option>`;
+        select.disabled = true;
+        note.textContent = selectedDevices().some(device => !device)
+          ? "Pick a device for all three angles to choose a shared frame rate."
+          : "These cameras report no frame rate in common, so each angle keeps its own. "
+            + "Repetition cuts will not line up until they match.";
+      } else {
+        if (!rates.some(rate => String(rate) === sharedFps)) {
+          const target = limits().min_fps;
+          sharedFps = String(rates.find(rate => rate >= target) ?? rates[0]);
+        }
+        select.disabled = false;
+        select.innerHTML = rates.map(rate =>
+          `<option value="${rate}" ${String(rate) === sharedFps ? "selected" : ""}>`
+          + `${rate} fps${rate >= limits().min_fps ? "" : " - below target"}</option>`
+        ).join("");
+        note.textContent = `All three angles will record at ${sharedFps}fps. `
+          + `Each Camera Mode below now chooses resolution only.`;
+      }
+      cameraRows.forEach(entry => entry.rebuild());
+    }
+
     async function loadSettings() {
       settings = await getJson("/api/settings");
       document.getElementById("backend").value = settings.backend;
@@ -2051,6 +2329,7 @@ APP_HTML = r"""<!doctype html>
 
       const holder = document.getElementById("cameraSettings");
       holder.innerHTML = "";
+      cameraRows = [];
       settings.cameras.forEach((camera, index) => {
         const div = document.createElement("div");
         div.className = "camera-settings";
@@ -2081,7 +2360,13 @@ APP_HTML = r"""<!doctype html>
         holder.append(div);
         setupCameraSettings(div, camera);
       });
+      syncFrameRate({cameras: settings.cameras});
     }
+
+    document.getElementById("frameRate").addEventListener("change", (event) => {
+      sharedFps = event.target.value;
+      syncFrameRate();
+    });
 
     function setupCameraSettings(row, camera) {
       const sourceSelect = row.querySelector('[data-field="source"]');
@@ -2090,30 +2375,52 @@ APP_HTML = r"""<!doctype html>
 
       function rebuildModes() {
         const device = deviceByPath(sourceSelect.value);
-        const options = modeOptions(device);
-        const current = currentModeKey({
+        // Only modes at the shared rate, so picking a mode cannot desync the
+        // angles. Without a shared rate (mismatched cameras) everything shows.
+        const every = modeOptions(device);
+        const options = sharedFps
+          ? every.filter(option => String(option.fps) === sharedFps)
+          : every;
+        const saved = {
           fourcc: row.querySelector('[data-field="fourcc"]').value,
           width: row.querySelector('[data-field="width"]').value,
           height: row.querySelector('[data-field="height"]').value,
           fps: row.querySelector('[data-field="fps"]').value,
-        });
+        };
+        // Match on resolution and rate when the exact key misses. A config
+        // saved before the format column disappeared still says "MJPG", and on
+        // DirectShow that is not a real difference -- treating it as one would
+        // make every stored mode look unavailable and silently snap the camera
+        // to something else the next time anyone opened Settings.
+        const exact = options.find(option => option.key === currentModeKey(saved));
+        const match = exact || options.find(option =>
+          String(option.width) === String(saved.width)
+          && String(option.height) === String(saved.height)
+          && String(option.fps) === String(saved.fps));
         // No "camera default" option on purpose: the driver default can be far
-        // below the dataset floor (the RealSense defaults to 640x480).
-        const hasCurrent = options.some(option => option.key === current);
+        // below the dataset target (the RealSense defaults to 640x480).
+        const hasCurrent = Boolean(match);
         const recommended = device?.recommended || null;
         const recommendedKey = recommended
           ? `${recommended.fourcc ?? ""}|${recommended.width}|${recommended.height}|${recommended.fps ?? ""}`
           : "";
-        const selectedKey = hasCurrent ? current : recommendedKey;
+        // The device's own recommendation may sit at a different rate, in which
+        // case fall back to the best option that is actually on offer here --
+        // modeOptions already sorts target-meeting and largest first.
+        const hasRecommended = options.some(option => option.key === recommendedKey);
+        const fallbackKey = hasRecommended ? recommendedKey : (options[0]?.key || "");
+        const selectedKey = match ? match.key : fallbackKey;
 
         modeSelect.innerHTML = options.length
           ? options.map(option => (
               `<option value="${escapeAttr(option.key)}" ${option.key === selectedKey ? "selected" : ""}>` +
               `${escapeAttr(option.label)}${option.key === recommendedKey ? " (recommended)" : ""}</option>`
             )).join("")
-          : `<option value="">No mode meets ${escapeAttr(limits().text)}</option>`;
+          : `<option value="">${escapeAttr(sharedFps ? `No mode at ${sharedFps}fps` : "No modes reported")}</option>`;
 
-        if (!hasCurrent && selectedKey) {
+        // Rewrite the hidden fields when the exact key missed, which covers both
+        // "snapped to a different mode" and "same mode, stale fourcc dropped".
+        if (!exact && selectedKey) {
           applyMode(modeFromKey(selectedKey));
         }
 
@@ -2122,8 +2429,13 @@ APP_HTML = r"""<!doctype html>
         } else if (!device.recordable) {
           summary.textContent = `${device.kind}: ${device.warning || "Choose a color camera stream."}`;
         } else {
-          const note = hasCurrent ? "" : " - snapped to the recommended mode";
-          summary.textContent = `${device.kind || "Color camera"}: ${options.length} modes at or above ${limits().text}${note}`;
+          const note = hasCurrent ? "" : " - snapped to the best available";
+          const at = sharedFps ? ` at ${sharedFps}fps` : "";
+          const meeting = options.filter(option => option.meets).length;
+          const reach = meeting
+            ? `${meeting} of ${options.length} resolutions${at} reach ${limits().text}`
+            : `no resolution${at} reaches ${limits().text}, recording anyway`;
+          summary.textContent = `${device.kind || "Color camera"}: ${reach}${note}`;
         }
       }
 
@@ -2139,13 +2451,16 @@ APP_HTML = r"""<!doctype html>
         row.querySelector('[data-field="height"]').value = "";
         row.querySelector('[data-field="fps"]').value = "";
         row.querySelector('[data-field="fourcc"]').value = "";
-        rebuildModes();
+        // A different device changes what rates all three share, so re-derive
+        // the shared rate and rebuild every row, not just this one.
+        syncFrameRate();
       });
 
       modeSelect.addEventListener("change", () => {
         applyMode(modeFromKey(modeSelect.value));
       });
 
+      cameraRows.push({row, rebuild: rebuildModes});
       rebuildModes();
     }
 
@@ -2157,13 +2472,15 @@ APP_HTML = r"""<!doctype html>
         if (device && !device.recordable) {
           throw new Error(`${camera.display_name || camera.label} is set to ${device.kind}. ${device.warning || "Choose a color camera stream."}`);
         }
-        const {min_width, min_height, min_fps, text} = limits();
+        const {min_width, min_height, min_fps, text, enforce} = limits();
         const name = camera.display_name || camera.label;
-        if (!(Number(camera.width) >= min_width && Number(camera.height) >= min_height)) {
+        const belowTarget = !(Number(camera.width) >= min_width && Number(camera.height) >= min_height)
+          || (camera.fps && Number(camera.fps) < min_fps);
+        // Only a hard block when the floor is being enforced. Otherwise the
+        // server saves it and hands back a warning; refusing here would put the
+        // machine back in the state where it cannot be configured at all.
+        if (belowTarget && enforce) {
           throw new Error(`${name}: pick a mode of at least ${text}.`);
-        }
-        if (camera.fps && Number(camera.fps) < min_fps) {
-          throw new Error(`${name}: ${camera.fps}fps is below the ${min_fps}fps minimum.`);
         }
         return camera;
       });
@@ -2189,6 +2506,7 @@ APP_HTML = r"""<!doctype html>
         const submitted = collectSettings();
         const payload = await postJson("/api/settings", submitted);
         clearActionError();
+        showActionNotice("Saved, with warnings", payload.warnings);
         label.textContent = payload.reopening ? "Saved. Reopening cameras..." : "Saved.";
         // Update in place rather than re-fetching /api/settings: that endpoint
         // rescans camera devices, which would collide with the reopen that has
@@ -2721,9 +3039,9 @@ class RecorderHandler(BaseHTTPRequestHandler):
                         raise RuntimeError("Stop recording before changing settings.")
                     if STATE.reopening:
                         raise RuntimeError("Camera settings are already being applied.")
-                apply_settings(payload)
+                warnings = apply_settings(payload)
                 STATE.reopen_cameras_background()
-                self.send_json({"ok": True, "reopening": True})
+                self.send_json({"ok": True, "reopening": True, "warnings": warnings})
                 return
             if self.path == "/api/review":
                 row = update_take_review(

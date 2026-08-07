@@ -144,9 +144,56 @@ identical cameras fall back to the unique PnP path, since those share a name.
 
 Settings lists the modes each camera really supports on Windows by asking ffmpeg
 (`-list_options`), because OpenCV can only report the mode already negotiated.
-Note that OpenCV's DirectShow backend ignores requests to switch to MJPG, so a
-camera limited to raw YUYV is limited by USB bandwidth: on USB 2.0 that caps
-1280x720 at about 15fps. Prefer a USB 3.0 port for any camera without MJPG.
+
+**OpenCV's DirectShow backend silently ignores `CAP_PROP_FOURCC`.** Asking for
+MJPG at 1280x720 returns YUY2; the format request is dropped while the
+resolution and fps requests are honoured. So on Windows the pixel format is not
+something this app can choose, and Settings does not pretend otherwise: modes
+that differ only by format are merged into one entry per resolution, and the
+format is left unset so DirectShow negotiates whatever that resolution needs.
+
+That also removes a trap. Two entries reading `1920x1080 @ 30 MJPG` and
+`1920x1080 @ 30 YUY2` used to issue byte-identical `VideoCapture` calls, so
+picking between them did nothing — while entries at different resolutions
+behaved very differently, which made it look as though the format was the cause.
+Merging drops the Windows mode list from roughly 400 entries to under 100.
+
+The bandwidth limit is real and unchanged: without MJPG on the wire, USB 2.0
+caps 1280x720 at about 15fps. Prefer a USB 3.0 port for any camera that cannot
+negotiate a compressed format.
+
+None of this applies to Linux. V4L2 does honour the format request, MJPG is what
+makes 1080p30 fit on USB 2.0 there, and the mode list is left exactly as the
+driver reports it.
+
+`MIN_WIDTH` / `MIN_HEIGHT` / `MIN_FPS` in `camera_config.py` are a quality
+*target*, not a gate. Settings recommends the best mode that clears them, sorts
+those to the top of each dropdown and marks the rest `below target`, but saving
+and recording still work underneath it -- a rig that cannot reach the target
+would otherwise be impossible to use at all. The warnings appear in a yellow
+banner after saving and after starting a take. Set `ENFORCE_QUALITY_FLOOR = True`
+to make the target a hard requirement again.
+
+### One frame rate for all three angles
+
+`segment_takes.py` finds the repetition boundaries on one angle and applies them
+to the other two **by frame number**, so the angles have to share a frame rate.
+Each `VideoWriter` is built from the rate its camera negotiated, and all three
+write on one shared clock, so equal rates give equal frame counts and frame N is
+the same instant everywhere. Unequal rates silently misalign every cut.
+
+Settings therefore has a single **Frame Rate (all angles)** control instead of a
+per-camera rate. It offers only the rates all three selected cameras can deliver,
+and each camera's `Camera Mode` then chooses a resolution at that rate. Changing
+a camera re-derives the shared list. If the three have no rate in common the
+control says so and each angle keeps its own, which is the one case where the cuts
+will not line up.
+
+A camera can still fall short of the rate it was given -- 1280x720 uncompressed
+is about 440 Mbps, so two of them on one USB 2.0 bus will each deliver well under
+30fps. That does not break alignment: the writer duplicates the most recent frame
+to keep the shared clock, so the file is choppy but still frame-aligned with the
+others. Recording warns when the negotiated rates differ.
 
 macOS still falls back to plain OpenCV indices; verify those in Settings after
 reconnecting anything.
