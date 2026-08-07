@@ -158,13 +158,65 @@ picking between them did nothing — while entries at different resolutions
 behaved very differently, which made it look as though the format was the cause.
 Merging drops the Windows mode list from roughly 400 entries to under 100.
 
-The bandwidth limit is real and unchanged: without MJPG on the wire, USB 2.0
-caps 1280x720 at about 15fps. Prefer a USB 3.0 port for any camera that cannot
-negotiate a compressed format.
+### Choose the `msmf` backend on Windows
+
+Because DirectShow will not switch to MJPG, a USB 2.0 webcam ends up sending raw
+YUY2 — 1920x1080 at 30fps is about 1.0 Gbps, far past what the connection can
+carry — so the camera negotiates itself down to single-digit frame rates. Media
+Foundation picks a compressed format instead and the same cameras run at full
+speed. Measured on one machine with all three streaming at once:
+
+| camera | dshow 720p | msmf 720p | dshow 1080p | msmf 1080p |
+|---|---|---|---|---|
+| generic USB 2.0 webcam | 9.6 | 29.7 | **3.4** | **29.7** |
+| Logitech C922 | 10.0 | 30.0 | **5.0** | **30.0** |
+| RealSense D435i RGB | 30.0 | 30.0 | 30.0 | 30.0 |
+
+This is not a bandwidth-sharing problem and moving cameras between ports does not
+help: each camera reads exactly the same alone as it does alongside the other
+two, and the machine has a single USB 3.1 host controller regardless of which
+port is used. The limit is the format the backend negotiates.
+
+Set `Backend` to `msmf` in Settings to use it. Cameras stay selectable by name:
+Media Foundation exposes no device names and does not enumerate in DirectShow's
+order, so `msmf_index_for()` fingerprints each index by the maximum resolution it
+clamps to and matches that against the named list ffmpeg reports. A fingerprint
+shared by two cameras is treated as no match rather than guessed.
+
+`auto` still means DirectShow on Windows, because Media Foundation returns no
+fourcc, reports fewer devices, and has not been exercised as widely here. Note
+that the browser preview costs more under `msmf`: MJPG frames have to be decoded
+and re-encoded for the preview stream, so lower `PREVIEW_FPS` if the capture rate
+drops once all three previews are running.
 
 None of this applies to Linux. V4L2 does honour the format request, MJPG is what
 makes 1080p30 fit on USB 2.0 there, and the mode list is left exactly as the
 driver reports it.
+
+### Reading the live fps
+
+The `live` figure on the Record page counts frames actually delivered, but it is
+a single one-second window refreshed once a second -- so the first reading after
+the cameras open covers their warm-up and reads far too low. Give it ten seconds
+before believing it.
+
+For ground truth, record a few seconds and count how many frames in the file are
+distinct. `_record_loop` writes on a wall clock and repeats the most recent frame
+when the camera has not produced a new one, so the file always holds
+`fps x duration` frames; duplicates are what reveal a camera falling behind. A
+healthy 1080p30 capture shows essentially no duplicates.
+
+## Only one recorder at a time
+
+The three cameras are exclusive, so a second copy of the app cannot open them.
+Starting one now checks `SERVER_PORT` first, prints where the running copy is,
+opens that page and exits, instead of quietly taking the next port and leaving
+two processes fighting over the hardware -- which used to surface as an
+unexplained failure to open the cameras, or a hang.
+
+Settings also has **Release Cameras** and **Reopen Cameras**, so the hardware can
+be handed to another program and taken back without restarting. Both refuse while
+a recording is in progress.
 
 `MIN_WIDTH` / `MIN_HEIGHT` / `MIN_FPS` in `camera_config.py` are a quality
 *target*, not a gate. Settings recommends the best mode that clears them, sorts

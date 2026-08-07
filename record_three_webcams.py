@@ -23,6 +23,7 @@ import sys
 import threading
 import traceback
 import time
+import urllib.request
 import webbrowser
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -92,6 +93,8 @@ def backend_value(name: str) -> int:
         return cv2.CAP_V4L2
     if name == "dshow":
         return cv2.CAP_DSHOW
+    if name == "msmf":
+        return cv2.CAP_MSMF
     if name == "avfoundation":
         return cv2.CAP_AVFOUNDATION
     return cv2.CAP_ANY
@@ -105,6 +108,10 @@ def normalize_source(source: str) -> int | str:
         # silently swaps left/right in the dataset. Cameras are therefore
         # stored by device name and resolved to today's index here -- the
         # Windows counterpart of Linux's /dev/v4l/by-id paths.
+        if resolved_backend() == cv2.CAP_MSMF:
+            index = msmf_index_for(source)
+            if index is not None:
+                return index
         for index, device in enumerate(dshow_devices()):
             if source in (device["name"], device["alt"]):
                 return index
@@ -959,24 +966,21 @@ COMMON_RATES = (120, 60, 30, 15)
 
 
 def collapse_dshow_modes(modes: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Merge away the pixel format, because DirectShow will not let us pick it.
+    """Merge away the pixel format, because Windows will not let us pick it.
 
-    Verified on this machine: opening with CAP_DSHOW and asking for MJPG at
-    1280x720 returns YUY2. OpenCV's DirectShow backend ignores
-    CAP_PROP_FOURCC entirely, so two menu entries that differ only by fourcc
-    issue exactly the same VideoCapture calls and give exactly the same stream.
+    Measured on this machine: asking CAP_DSHOW for MJPG at 1280x720 returns
+    YUY2, and CAP_MSMF reports no fourcc at all. Neither Windows backend
+    honours CAP_PROP_FOURCC, so two menu entries differing only by format issue
+    exactly the same VideoCapture calls and give exactly the same stream.
     Listing both doubles the menu and makes it look as though one is faster --
     what actually differs is the resolution each format happens to be offered
     at, since MJPG is usually advertised at sizes YUY2 is not.
 
-    So collapse to one entry per resolution and leave fourcc unset, which lets
-    DirectShow negotiate whatever format that resolution needs. On V4L2 the
-    fourcc request does work and MJPG is what makes 1080p30 fit on USB 2.0, so
-    this only ever runs for DirectShow.
+    So collapse to one entry per resolution and leave fourcc unset, letting the
+    backend negotiate whatever that resolution needs. Only called from the
+    Windows enumeration path; V4L2 does honour the request, and MJPG there is
+    what makes 1080p30 fit on USB 2.0, so its list is left alone.
     """
-    if resolved_backend() != cv2.CAP_DSHOW:
-        return modes
-
     merged: dict[tuple[int, int], dict[str, Any]] = {}
     for mode in modes:
         width, height = int(mode["width"]), int(mode["height"])
@@ -1003,6 +1007,58 @@ def collapse_dshow_modes(modes: list[dict[str, Any]]) -> list[dict[str, Any]]:
         key=lambda mode: (mode["width"] * mode["height"], max(mode["fps_values"])),
         reverse=True,
     )
+
+
+MSMF_INDEX_CACHE: dict[str, int | None] = {}
+MSMF_PROBE_LIMIT = 10  # same ceiling list_generic_camera_devices() uses
+
+
+def msmf_index_for(name: str) -> int | None:
+    """Find the Media Foundation index of a camera known only by its name.
+
+    OpenCV exposes no device-name API, and Media Foundation does not enumerate
+    in DirectShow's order -- on the test machine dshow[1]/dshow[3] are
+    msmf[2]/msmf[0]. Since ffmpeg only reports DirectShow names, the two lists
+    are matched by fingerprint: ask each MSMF index for an impossible
+    resolution, and whatever it clamps to is that camera's maximum, which is
+    compared against the mode list ffmpeg gave for each named device.
+
+    Worth the trouble because Media Foundation is dramatically faster on
+    bandwidth-limited webcams -- measured 30fps at 1080p where DirectShow
+    manages 3.4 -- and picking cameras by raw index would silently reassign
+    left/right on the next replug. Returns None when the fingerprint is
+    ambiguous or nothing matches, and the caller falls back to the name.
+    """
+    if name in MSMF_INDEX_CACHE:
+        return MSMF_INDEX_CACHE[name]
+
+    sizes: dict[tuple[int, int], list[str]] = {}
+    for device_name in dshow_device_names():
+        modes = dshow_modes(device_name)
+        if not modes:
+            continue
+        biggest = max((int(mode["width"]), int(mode["height"])) for mode in modes)
+        sizes.setdefault(biggest, []).append(device_name)
+
+    with CAMERA_IO_LOCK:
+        for index in range(MSMF_PROBE_LIMIT):
+            with quiet_opencv():
+                capture = cv2.VideoCapture(index, cv2.CAP_MSMF)
+                if not capture.isOpened():
+                    capture.release()
+                    continue
+                capture.set(cv2.CAP_PROP_FRAME_WIDTH, 99999)
+                capture.set(cv2.CAP_PROP_FRAME_HEIGHT, 99999)
+                fingerprint = (int(capture.get(cv2.CAP_PROP_FRAME_WIDTH)),
+                               int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT)))
+                capture.release()
+            # Only a fingerprint unique to one camera can be trusted.
+            matches = sizes.get(fingerprint, [])
+            if len(matches) == 1:
+                MSMF_INDEX_CACHE.setdefault(matches[0], index)
+
+    MSMF_INDEX_CACHE.setdefault(name, None)
+    return MSMF_INDEX_CACHE[name]
 
 
 def list_dshow_camera_devices() -> list[dict[str, Any]]:
@@ -1184,6 +1240,12 @@ def open_capture(camera: dict[str, Any]) -> cv2.VideoCapture:
         raise RuntimeError(f"'{source}' is not connected")
     with CAMERA_IO_LOCK:
         capture = cv2.VideoCapture(resolved, resolved_backend())
+        if not capture.isOpened():
+            # Never configure a handle that did not open. Media Foundation can
+            # block forever inside capture.set() on a device another process
+            # holds, and it blocks while owning CAMERA_IO_LOCK, so the whole app
+            # freezes with no message. Hand it back and let the caller report it.
+            return capture
         fourcc = fourcc_value(camera.get("fourcc"))
         if fourcc is not None:
             capture.set(cv2.CAP_PROP_FOURCC, fourcc)
@@ -1541,7 +1603,10 @@ class RecorderState:
                     try:
                         capture = open_capture(camera)
                         if not capture.isOpened():
-                            raise RuntimeError("could not open")
+                            raise RuntimeError(
+                                "could not open -- another program may be using it "
+                                "(a second copy of this recorder, or a video call)"
+                            )
                         ok, frame = capture.read()
                         if not ok or frame is None:
                             capture.release()
@@ -1919,7 +1984,7 @@ APP_HTML = r"""<!doctype html>
     <section id="settingsPage" class="hidden">
       <div class="panel">
         <div class="settings-grid">
-          <label>Backend <select id="backend"><option>v4l2</option><option>auto</option><option>dshow</option><option>avfoundation</option></select></label>
+          <label>Backend <select id="backend"><option>v4l2</option><option>auto</option><option>dshow</option><option>msmf</option><option>avfoundation</option></select></label>
           <label>Frame Rate (all angles) <select id="frameRate"></select></label>
           <label>Output Folder <input id="outputRoot"></label>
           <label>Video Ext <input id="videoExtension"></label>
@@ -1935,6 +2000,8 @@ APP_HTML = r"""<!doctype html>
       </div>
       <div class="settings-actions">
         <button id="saveSettingsBtn" class="success">Save Settings</button>
+        <button id="releaseCamerasBtn" title="Let another program use the cameras without quitting">Release Cameras</button>
+        <button id="reopenCamerasBtn" title="Take the cameras back">Reopen Cameras</button>
         <span id="settingsStatus" class="hint"></span>
       </div>
     </section>
@@ -2362,6 +2429,30 @@ APP_HTML = r"""<!doctype html>
       });
       syncFrameRate({cameras: settings.cameras});
     }
+
+    document.getElementById("releaseCamerasBtn").addEventListener("click", async () => {
+      const label = document.getElementById("settingsStatus");
+      try {
+        await postJson("/api/release_cameras");
+        clearActionError();
+        label.textContent = "Cameras released. Another program can use them now.";
+        await refreshStatus();
+      } catch (error) {
+        showActionError("Could not release the cameras", error.message);
+      }
+    });
+
+    document.getElementById("reopenCamerasBtn").addEventListener("click", async () => {
+      const label = document.getElementById("settingsStatus");
+      try {
+        await postJson("/api/reopen_cameras");
+        clearActionError();
+        label.textContent = "Reopening cameras...";
+        await refreshStatus();
+      } catch (error) {
+        showActionError("Could not reopen the cameras", error.message);
+      }
+    });
 
     document.getElementById("frameRate").addEventListener("change", (event) => {
       sharedFps = event.target.value;
@@ -3043,6 +3134,27 @@ class RecorderHandler(BaseHTTPRequestHandler):
                 STATE.reopen_cameras_background()
                 self.send_json({"ok": True, "reopening": True, "warnings": warnings})
                 return
+            if self.path == "/api/release_cameras":
+                # Lets the operator hand the cameras to another program without
+                # quitting, and take them back afterwards. Holding all three for
+                # the life of the process is what makes them feel like hostages.
+                with STATE.lock:
+                    if STATE.recording:
+                        raise RuntimeError("Stop recording before releasing the cameras.")
+                    if STATE.reopening:
+                        raise RuntimeError("The cameras are already being reopened.")
+                STATE.close_cameras()
+                self.send_json({"ok": True, "released": True})
+                return
+            if self.path == "/api/reopen_cameras":
+                with STATE.lock:
+                    if STATE.recording:
+                        raise RuntimeError("Stop recording first.")
+                    if STATE.reopening:
+                        raise RuntimeError("The cameras are already being reopened.")
+                STATE.reopen_cameras_background()
+                self.send_json({"ok": True, "reopening": True})
+                return
             if self.path == "/api/review":
                 row = update_take_review(
                     sanitize_vocab(str(payload.get("slug", ""))),
@@ -3170,7 +3282,34 @@ class RecorderHandler(BaseHTTPRequestHandler):
                 remaining -= len(chunk)
 
 
+def running_instance_url() -> str:
+    """URL of a recorder already running here, or "" if there is none.
+
+    Without this a second copy quietly takes the next free port and then fights
+    the first one for the cameras, which surfaces as an unexplained failure to
+    open them -- or, under Media Foundation, as a hang. The port doubles as the
+    lock: only this app answers /api/status with a camera list.
+    """
+    url = f"http://{config.SERVER_HOST}:{int(config.SERVER_PORT)}"
+    try:
+        with urllib.request.urlopen(f"{url}/api/status", timeout=2) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except Exception:
+        return ""
+    return url if isinstance(payload, dict) and "cameras" in payload else ""
+
+
 def main() -> int:
+    running = running_instance_url()
+    if running:
+        print(
+            f"A recorder is already running at {running} and it is holding the cameras.\n"
+            "Opening that one instead. Close it first if you meant to restart.",
+            flush=True,
+        )
+        webbrowser.open(running)
+        return 1
+
     STATE.reopen_cameras()
     server = make_server()
     host, port = server.server_address
